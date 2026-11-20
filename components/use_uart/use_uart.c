@@ -58,7 +58,8 @@ void uart1_config(int txd_pin, int rxd_pin)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_APB,
     };
-    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, BUF_SIZE, BUF_SIZE, 0, NULL, 0));
+    /* RX 4KB：报告多帧连发时，接收任务短暂忙于解析也不丢字节 */
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, BUF_SIZE * 4, BUF_SIZE, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &uart_config));
     uart_set_pin(UART_NUM_1, txd_pin, rxd_pin, ECHO_TEST_RTS, ECHO_TEST_CTS);
 }
@@ -198,8 +199,12 @@ void uart_mfp_send(const uint8_t *data, size_t len)
     //vTaskDelay(pdMS_TO_TICKS(1));
     //uart_flush_input(ECHO_UART_PORT_NUM);
     
-    // 打印发送的数据
-    // printf("[MFP_TX] ");for(int i = 0; i < len; i++){printf("%02X ",data[i]);}printf("\n");
+    /* 只在床控命令真正写出时打印。周期状态帧不经过这里。 */
+    // printf("[MFP_TX] len=%u ", (unsigned)len);
+    // for (size_t i = 0; i < len; i++) {
+    //     printf("%02X ", data[i]);
+    // }
+    // printf("\n");
 }
 
 

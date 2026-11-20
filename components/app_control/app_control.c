@@ -28,6 +28,7 @@
 #include "qs_protobuf.h"
 #include "mqtt_client.h"
 #include "esp_task_wdt.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "use_mfp.h"
 #include "use_ota.h"
@@ -35,7 +36,7 @@
 // ==================== 调试配置开关 ====================
 // 量产时将下面的宏改为 0，调试时改为 1
 #define ENABLE_DEBUG_DISPLAY    0   // 1=启用调试显示任务  0=关闭（量产）
-#define ENABLE_PERFORMANCE_MON  0   // 1=启用性能监控任务  0=关闭（量产）
+#define ENABLE_PERFORMANCE_MON  1   // 1=启用性能监控任务  0=关闭（量产）
 #define ENABLE_MFP_DETAIL_LOG   0   // 1=启用MFP详细日志  0=仅错误日志（量产）
 // ======================================================
 
@@ -58,14 +59,8 @@ time_t now;
 static uint16_t human_year;
 static uint8_t human_mon;
 struct tm ti;
-bool pause_uart_task = true;
-TaskHandle_t uart_handle = NULL;
 bool get_5s_flag = false;
 bool mqtt_send_mutex = true;
-
-uint8_t *uart_recbuff;
-uint8_t *sing_cmd_value;
-uint8_t *mux_sing_cmd_value;
 
 char json_report_name[32] = {0};
 
@@ -109,36 +104,6 @@ void set_cli_report_name(char* data,char len)
 {
     memset(cli_report_name, 0, 32);
     memcpy(cli_report_name,data,len);
-}
-static void report_cli_up(void)   //指令下发
-{
-    // return_value[1024] = {0};
-    // char get_report_cmd1[]="list";
-    char get_report_cmd2[12]={0};
-    switch (report_cli_data[0])
-    {
-    // case 1:
-    //     printf("get_report_cmd1");
-    //     set_bc(device_info->utc.time_stamp, get_report_cmd1, 1, 1, return_value, 50);  //获取list列表
-    //     printf("ble_test list %s",return_value);
-    //     report_cli_data[0] = 0;
-    //     break;
-    case 2:   //睡眠报告上传指令
-        sprintf(get_report_cmd2, "report %d",report_cli_data[1]);
-        printf("get_report_cmd2 %s\n", get_report_cmd2);
-        // sleep_up_flag = 1;
-        memset(json_report_name, 0, 32);
-        strcpy(json_report_name,cli_report_name);
-        set_bc(device_info->utc.time_stamp, get_report_cmd2, 0, 0, NULL, 50);   //睡眠报告上传云端
-        
-        //vTaskDelay(60 * 1000 / portTICK_PERIOD_MS);
-        sleep_up_flag = 0;
-        report_cli_data[0] = 0;
-        break;
-  
-    default:
-        break;
-    }
 }
 /*
     static void bochuang_test(uint8_t data1,uint8_t data2)
@@ -547,7 +512,15 @@ uint16_t crc16_compute(uint8_t const *p_data, uint32_t size)
 	return crc;
 }
 
-void report_to_aliyun(uint8_t type, uint8_t *value, uint16_t len)
+/* esp_mqtt_client_publish 内部有 API 锁，可多任务调用；不再看 mqtt_send_mutex，避免报告包被静默丢弃 */
+static void sleep_report_publish(const char *json)
+{
+    if (get_mqtt_status()) {
+        esp_mqtt_client_publish(client, user_sleep_data_publish_topic, json, strlen(json), 0, 0);
+    }
+}
+
+void report_to_aliyun(uint8_t type, uint8_t *value, uint16_t len, const char *report_name)
 {
     if (!value || len == 0) return;
     uint16_t one_packet_len = 200;   //256;  //128;    //64;   //修改
@@ -569,7 +542,7 @@ void report_to_aliyun(uint8_t type, uint8_t *value, uint16_t len)
             cJSON_AddItemToObject(firstItem,"id",cJSON_CreateString(device_info->id));
             cJSON_AddItemToObject(firstItem,"ts",cJSON_CreateNumber(device_info->utc.time_stamp));
             cJSON_AddItemToObject(firstItem,"type",cJSON_CreateNumber(type));
-            cJSON_AddItemToObject(firstItem,"report",cJSON_CreateString(json_report_name));
+            cJSON_AddItemToObject(firstItem,"report",cJSON_CreateString(report_name));
 
             secondItem = cJSON_CreateObject();
             cJSON_AddItemToObject(secondItem,"len",cJSON_CreateNumber(len));
@@ -589,21 +562,10 @@ void report_to_aliyun(uint8_t type, uint8_t *value, uint16_t len)
             if(p_str)
             {
                 cJSON_Minify(p_str);
-                printf("%s\n", p_str); //打印创建的字符串
-                if(get_mqtt_status())
-                {   
-                    
-                    if(mqtt_send_mutex == true)
-                    {
-                        mqtt_send_mutex = false;
-                        esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)p_str, strlen((char *)p_str), 0, 0);
-                        mqtt_send_mutex = true;                        
-                    }
-                    else
-                    {
-                        printf("mqtt_send_mutex1\n");
-                    }
-                }
+                /* 只打包序号和长度。整包 printf 会把 200 个采样值刷到串口，占住 CPU。 */
+                // printf("report put type=%u packet=%u/%u bytes=%u\n",
+                //        (unsigned)type, (unsigned)i, (unsigned)packet_num, (unsigned)strlen(p_str));
+                sleep_report_publish(p_str);
                 free(p_str);                      //一定要记得释放,不然会导致内存泄漏
                 p_str = NULL;
             }
@@ -617,7 +579,7 @@ void report_to_aliyun(uint8_t type, uint8_t *value, uint16_t len)
         cJSON_AddItemToObject(firstItem,"id",cJSON_CreateString(device_info->id));
         cJSON_AddItemToObject(firstItem,"ts",cJSON_CreateNumber(device_info->utc.time_stamp));
         cJSON_AddItemToObject(firstItem,"type",cJSON_CreateNumber(type));
-        cJSON_AddItemToObject(firstItem,"report",cJSON_CreateString(json_report_name));
+        cJSON_AddItemToObject(firstItem,"report",cJSON_CreateString(report_name));
 
         secondItem = cJSON_CreateObject();
         cJSON_AddItemToObject(secondItem,"len",cJSON_CreateNumber(len));
@@ -636,24 +598,94 @@ void report_to_aliyun(uint8_t type, uint8_t *value, uint16_t len)
         cJSON_AddItemToObject(firstItem,"data",secondItem);
         memset(json_buff, 0, 1200);     //1024
         cJSON_PrintPreallocated(firstItem, json_buff, 1200, 1);   //1024
-        printf("%s\n", json_buff); //打印创建的字符串
-        if(get_mqtt_status())
-        {   
-            if(mqtt_send_mutex == true)
-            {
-                mqtt_send_mutex = false;
-                esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
-                mqtt_send_mutex = true;                        
-            }
-            else
-            {
-                printf("mqtt_send_mutex2\n");
-            }
-        }
+        /* 只打包序号和长度。整包 printf 会把 200 个采样值刷到串口，占住 CPU。 */
+        // printf("report put type=%u packet=%u/%u bytes=%u\n",
+        //        (unsigned)type, (unsigned)i, (unsigned)packet_num, (unsigned)strlen(json_buff));
+        sleep_report_publish(json_buff);
         
         cJSON_Delete(firstItem); 
     }
     free(json_buff);
+}
+
+/* ---------- 睡眠报告上报队列：串口任务只入队，report_up_task 负责组包和 MQTT ---------- */
+#define REPORT_UP_QUEUE_LEN     16
+#define REPORT_TYPE_SUMMARY     0x05    /* data 是已拼好的 JSON 字符串 */
+
+typedef struct {
+    uint8_t  type;          /* 0x05 综合 JSON；0x06~0x0c 原始序列 */
+    uint16_t len;
+    uint8_t *data;          /* malloc，report_up_task 用完释放 */
+    char     report[32];    /* 入队时的报告名，避免补传下一份时被覆盖 */
+} report_up_job_t;
+
+static QueueHandle_t s_report_up_queue = NULL;
+static TaskHandle_t  s_report_up_task  = NULL;
+static TaskHandle_t  s_realtime_up_task = NULL;
+
+static void report_up_enqueue(uint8_t type, const uint8_t *data, uint16_t len)
+{
+    report_up_job_t job = { .type = type, .len = len };
+
+    if (s_report_up_queue == NULL || data == NULL || len == 0) {
+        return;
+    }
+    job.data = malloc(len + 1);
+    if (job.data == NULL) {
+        printf("report_up: malloc fail type=%u len=%u\n", type, len);
+        return;
+    }
+    memcpy(job.data, data, len);
+    job.data[len] = '\0';
+    strlcpy(job.report, json_report_name, sizeof(job.report));
+    if (xQueueSend(s_report_up_queue, &job, 0) != pdTRUE) {
+        printf("report_up: queue full, drop type=%u\n", type);
+        free(job.data);
+    }
+}
+
+#define REPORT_TYPE_LAST        0x0c    /* 完整报告的最后一段 */
+
+static volatile bool s_report_up_busy = false;      /* report_up_task 正在处理一段 */
+static volatile bool s_report_last_done = false;    /* 当前报告的最后一段已上报 */
+
+static void report_up_task(void *pv)
+{
+    report_up_job_t job;
+
+    while (1) {
+        if (xQueueReceive(s_report_up_queue, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        s_report_up_busy = true;
+        if (job.type == REPORT_TYPE_SUMMARY) {
+            sleep_report_publish((const char *)job.data);
+        } else {
+            report_to_aliyun(job.type, job.data, job.len, job.report);
+        }
+        /* 只认当前报告的最后一段，上一份超时后迟到的 0x0c 不算 */
+        if (job.type == REPORT_TYPE_LAST && strcmp(job.report, json_report_name) == 0) {
+            s_report_last_done = true;
+        }
+        free(job.data);
+        s_report_up_busy = false;
+    }
+}
+
+static bool report_upload_idle(void)
+{
+    return uxQueueMessagesWaiting(s_report_up_queue) == 0 && !s_report_up_busy;
+}
+
+/* 5s / 60s 数据解析完成后通知 realtime_up_task */
+#define REALTIME_EVT_5S         (1UL << 0)
+#define REALTIME_EVT_60S        (1UL << 1)
+
+static void realtime_up_notify(uint32_t evt)
+{
+    if (s_realtime_up_task != NULL) {
+        xTaskNotify(s_realtime_up_task, evt, eSetBits);
+    }
 }
 void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
 {
@@ -728,17 +760,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
                                                                                                         m_sleep_cycle_pb_msg_de->Longest_SA_time
                                                                                                         );
            //  printf("%s\n",send_json_value);
-          
-            if(get_mqtt_status())
-            {
-                if(mqtt_send_mutex == true)
-                {
-                    mqtt_send_mutex = false;
-                    // printf("%s\n",send_json_value);
-                    esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)send_json_value, strlen((char *)send_json_value), 0, 0);
-                    mqtt_send_mutex = true;
-                }
-            }
+            report_up_enqueue(REPORT_TYPE_SUMMARY, (uint8_t *)send_json_value, strlen(send_json_value));
         }
         free(m_sleep_cycle_pb_msg_de);
         break;
@@ -750,7 +772,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("state_len = %d\n",m_state_pb_msg_de->data_len);
-            report_to_aliyun(type, m_state_pb_msg_de->data, m_state_pb_msg_de->data_len);
+            report_up_enqueue(type, m_state_pb_msg_de->data, m_state_pb_msg_de->data_len);
         }
 
         free(m_state_pb_msg_de);
@@ -763,7 +785,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("heartbeat_len = %d\n",m_heartbeat_pb_msg_de->data_len);
-            report_to_aliyun(type, m_heartbeat_pb_msg_de->data, m_heartbeat_pb_msg_de->data_len);
+            report_up_enqueue(type, m_heartbeat_pb_msg_de->data, m_heartbeat_pb_msg_de->data_len);
         }
 
         free(m_heartbeat_pb_msg_de);
@@ -776,7 +798,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("breathrate_len = %d\n",m_breathrate_pb_msg_de->data_len);
-            report_to_aliyun(type, m_breathrate_pb_msg_de->data, m_breathrate_pb_msg_de->data_len);
+            report_up_enqueue(type, m_breathrate_pb_msg_de->data, m_breathrate_pb_msg_de->data_len);
         }
 
         free(m_breathrate_pb_msg_de);
@@ -789,7 +811,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("movemen_len = %d\n",m_movement_pb_msg_de->data_len);
-            report_to_aliyun(type, m_movement_pb_msg_de->data, m_movement_pb_msg_de->data_len);
+            report_up_enqueue(type, m_movement_pb_msg_de->data, m_movement_pb_msg_de->data_len);
         }
 
         free(m_movement_pb_msg_de);
@@ -802,7 +824,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("snore_len = %d\n",m_snore_pb_msg_de->data_len);
-            report_to_aliyun(type, m_snore_pb_msg_de->data, m_snore_pb_msg_de->data_len);
+            report_up_enqueue(type, m_snore_pb_msg_de->data, m_snore_pb_msg_de->data_len);
         }
  
         free(m_snore_pb_msg_de);
@@ -815,7 +837,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("sbp_len = %d\n",m_sbp_pb_msg_de->data_len);
-            report_to_aliyun(type, m_sbp_pb_msg_de->data, m_sbp_pb_msg_de->data_len);
+            report_up_enqueue(type, m_sbp_pb_msg_de->data, m_sbp_pb_msg_de->data_len);
         }
 
         free(m_sbp_pb_msg_de);
@@ -828,7 +850,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
         if(ret == QS_SUCCESS)
         {
             printf("dbp_len = %d\n",m_dbp_pb_msg_de->data_len);
-            report_to_aliyun(type, m_dbp_pb_msg_de->data, m_dbp_pb_msg_de->data_len);
+            report_up_enqueue(type, m_dbp_pb_msg_de->data, m_dbp_pb_msg_de->data_len);
         }
   
         free(m_dbp_pb_msg_de);
@@ -856,6 +878,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
                 get_5s_flag = true;
             }
             memcpy(user_5s_sensor_info, m_5s_pb_msg_de, sizeof(qs_pb_msg_sensor_5sec_info));
+            realtime_up_notify(REALTIME_EVT_5S);
         }
         free(m_5s_pb_msg_de);
         break;
@@ -877,6 +900,7 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
             // printf("breath_rate = %d\n",m_60s_pb_msg_de->breath_rate);
             // printf("\n\r"); 
             memcpy(user_60s_sensor_info, m_60s_pb_msg_de, sizeof(qs_pb_msg_sensor_1min_info));
+            realtime_up_notify(REALTIME_EVT_60S);
         }
         free(m_60s_pb_msg_de);
         break;
@@ -927,193 +951,47 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
     
 }
 
-void muilt_cmd_parse(uint8_t *value, size_t len)
+/* ---------- SU2 串口：拆帧、拼多帧、CLI 收发在 su2_link.c，这里只处理业务 ---------- */
+static volatile bool s_sensor_id_learned = false;
+
+/* 传感器上行帧 [9..18] 是设备号。接收任务里只记下来，set addr 3 / set mode 4 由 report_sync_task 发 */
+static void su2_on_frame(const uint8_t *frame, uint16_t frame_len)
 {
-    uint8_t cmd_num = 0;
-    uint16_t mux_sing_cmd_len = 0;
-    uint8_t type =0;
-    size_t value_offset = 0;
-
-    for(uint16_t i=0;i<len;i++)
-    {
-        if(value[i] == 0xaa && value[i+1] == 0x55)
-        {
-            cmd_num ++;
-        }
+    if (devic_id_flag != 0 || s_sensor_id_learned || frame_len < 19) {
+        return;
     }
-
-    printf("has %d frams\n",cmd_num);
-
-    for(uint8_t i=0;i<cmd_num;i++)
-    {   
-
-        printf("%d frams is parse ...\n",i);
-        memset(sing_cmd_value, 0, 1024 * sizeof(uint8_t));
-        memcpy(sing_cmd_value, &value[value_offset], value[value_offset + 3] + 8);
-        // for (uint16_t j = 0; j < value[3] + 9; j++)
-        // {
-        //     printf("%x ", sing_cmd_value[j]);
-        // }
-        printf("\n\r");
-        value_offset = value_offset + value[value_offset + 3] + 8;
-        //memcpy(value, value + value[3] + 8, len);
-        if((sing_cmd_value[2] & 0xf0) == 0)   //单帧
-        {
-            single_cmd_parse(sing_cmd_value + 7, sing_cmd_value[3] - 1, sing_cmd_value[6]);
-        }
-        else if((sing_cmd_value[2] & 0xf0) > 0)
-        {
-            printf("mux_sing_cmd_value %x\n",sing_cmd_value[2]);
-            if((sing_cmd_value[2] == 0x11))    //多帧首帧
-            {
-                type = sing_cmd_value[6];
-                memcpy(mux_sing_cmd_value + mux_sing_cmd_len, sing_cmd_value + 7, sing_cmd_value[3] - 1);
-                mux_sing_cmd_len += sing_cmd_value[3] - 1;
-                printf("0x11 len = %d\n",mux_sing_cmd_len);
-            }
-            else if((sing_cmd_value[2] & 0x10) == 0x10)   //多帧非尾帧
-            {
-                memcpy(mux_sing_cmd_value + mux_sing_cmd_len, sing_cmd_value + 6, sing_cmd_value[3]);
-                mux_sing_cmd_len += sing_cmd_value[3];
-                printf("0x31 len = %d\n",mux_sing_cmd_len);
-            }
-            else if((sing_cmd_value[2] & 0x10) == 0x00)   //多帧尾帧
-            {
-                memcpy(mux_sing_cmd_value + mux_sing_cmd_len, sing_cmd_value + 6, sing_cmd_value[3]);
-                mux_sing_cmd_len += sing_cmd_value[3];
-                printf("0x41 len = %d\n",mux_sing_cmd_len);
-                single_cmd_parse(mux_sing_cmd_value, mux_sing_cmd_len, type);    //解析数据
-                printf("mux: ");
-                // for (uint16_t i = 0; i < mux_sing_cmd_len; i++)
-                // {
-                //     printf("%x ", mux_sing_cmd_value[i]);
-                // }
-                printf("\n\r");
-                mux_sing_cmd_len = 0;
-            }
-        }
-    }
-
+    memcpy(device_id, &frame[9], 10);
+    su2_link_set_device_id(device_id);
+    printf("devic_id finish device_id = %s\n", device_id);
+    s_sensor_id_learned = true;
 }
 
-char *report_muilt_cmd_parse(uint8_t *value, size_t len)
+/* 学到设备号后初始化传感器，完成后才置 devic_id_flag，utc_get_task 再接着发 set rtc / version */
+static void sensor_link_init_poll(void)
 {
-    uint8_t cmd_num = 0;
-    uint8_t sing_cmd_value2[256] = {0};     //缩减 2048
-    uint8_t temp[2304] = {0};               //缩减 4096
-    uint32_t report_len = 0;
-    char *report = (char*)malloc(sizeof(char) * 1024);
+    char rsp[64];
 
-    qs_pb_msg_state_raw_data *m_state_pb_msg_de = (qs_pb_msg_state_raw_data *)malloc(sizeof(qs_pb_msg_state_raw_data));
-
-    for(uint16_t i=0;i<len;i++)   //分帧
-    {
-        if(value[i] == 0xaa && value[i+1] == 0x55)
-        {
-            cmd_num ++;   //帧数
-        }
+    if (!s_sensor_id_learned) {
+        return;
     }
-
-    for(uint8_t i=0;i<cmd_num;i++)
-    {   
-        vTaskDelay(10 / portTICK_PERIOD_MS);
-        memcpy(sing_cmd_value2, value, value[3] + 8);
-        printf("report_muilt_cmd_parse");
-        // for (uint16_t i = 0; i < value[3] + 8; i++)
-        // {
-        //     printf("%x ", sing_cmd_value2[i]);
-        // }
-        printf("\n\r");
-        len = len - value[3] -8;   //剩余字节数
-        memcpy(temp, value + value[3] + 8, len);
-        memset(value, 0, len);
-        memcpy(value, temp, len);    //将数据往前推一帧
-        
-        memset(m_state_pb_msg_de, 0, sizeof(qs_pb_msg_state_raw_data));
-        qs_ret_code_t ret = qs_pb_state_raw_data_decode((char *)sing_cmd_value2 + 7, sing_cmd_value2[3] - 1, m_state_pb_msg_de);
-        if(ret == QS_SUCCESS)
-        {
-            // printf("%s %d\n",m_state_pb_msg_de->data, m_state_pb_msg_de->data_len);      // 注释 xiugai
-            strcpy(report + report_len, (char *)m_state_pb_msg_de->data);
-            report_len += strlen((char *)m_state_pb_msg_de->data);
-        }
-    }
-    free(m_state_pb_msg_de);
-    return report;
-}
-void uart_data_parser_task(void *pv)
-{
-    uart_recbuff = (uint8_t *) malloc(RX_BUF_SIZE * sizeof(uint8_t));
-    //uart_recbuff = (uint8_t *) heap_caps_malloc(RX_BUF_SIZE * sizeof(uint8_t), MALLOC_CAP_SPIRAM); 
-    memset(uart_recbuff, 0, RX_BUF_SIZE * sizeof(uint8_t));  
-    sing_cmd_value = (uint8_t *)malloc(1024 * sizeof(uint8_t));    //缩减1024
-    memset(sing_cmd_value, 0, 1024 * sizeof(uint8_t));
-    mux_sing_cmd_value = (uint8_t *)malloc(2048 * sizeof(uint8_t));    //缩减2048
-    memset(mux_sing_cmd_value, 0, 2048 * sizeof(uint8_t));
-
-    uart1_config(UART1_TXD, UART1_RXD);
-    vTaskDelay(500 / portTICK_PERIOD_MS);   //test
-    printf("为什么还没有进入uart_data_parser_task\n");
-    while (1)
-    { 
-        while(pause_uart_task)
-        {
-            int rxBytes = uart_read_bytes(UART_NUM_1, uart_recbuff, RX_BUF_SIZE, 20 / portTICK_RATE_MS);
-            if (rxBytes > 0) 
-            {
-                // printf("uart_rx Bytes:%d\n",rxBytes);
-                // printf("bc data:// ");
-                // for (uint16_t i = 0; i < rxBytes; i++)
-                // {
-                //     printf("%x ", uart_recbuff[i]);
-                // }
-                // printf("\n\r");
-                if(uart_recbuff[0] == 0xaa && uart_recbuff[1] == 0x55)
-                {
-                    // if((devic_id_flag == 0)||(uart_recbuff[6]==4))   //xiugai
-                    if(devic_id_flag == 0)
-                    {
-                        memcpy(device_id,&uart_recbuff[9],10);
-                        printf("devic_id finish device_id = %s\n",device_id);
-                        devic_id_flag = 1;
-
-                        printf("sssset addr 3 \n");    //xiugai
-                        char return_value[100] = {0};
-                        set_bc(device_info->utc.time_stamp, "set addr 3", 1, 0, return_value, 100);
-                        printf("set addr 3 = %s\n",return_value);
-                        // set_bc(device_info->utc.time_stamp, "version", 1, 0, device_version, 200);
-                        // printf("bc version = %s\n",device_version);         
-                        set_bc(device_info->utc.time_stamp, "set mode 4", 1, 0, return_value, 100);
-                        printf("set mode 4 = %s\n",return_value);                
-                    }
-                    
-                    //单帧单指令
-                    if(uart_recbuff[3] == rxBytes-8)
-                    {
-                        // printf(" 串口_单帧数据 \n"); 
-                        single_cmd_parse(uart_recbuff + 7, rxBytes - 9, uart_recbuff[6]);
-                    }
-                    //单帧多指令
-                    else
-                    {
-                        // printf(" 串口_多帧数据 \n"); 
-                        muilt_cmd_parse(uart_recbuff, rxBytes);
-                    }        
-                }
-            }
-        }
-        vTaskDelay(100 / portTICK_PERIOD_MS);   
-    }
-    free(uart_recbuff);
-    free(sing_cmd_value);
-    free(mux_sing_cmd_value);
-    vTaskDelete(NULL);
+    s_sensor_id_learned = false;
+    su2_cli_exec("set addr 3", rsp, sizeof(rsp), 300);
+    printf("set addr 3 = %s\n", rsp);
+    su2_cli_exec("set mode 4", rsp, sizeof(rsp), 300);
+    printf("set mode 4 = %s\n", rsp);
+    devic_id_flag = 1;
 }
 
 
 void snoring_detection_func(void)
 {
     uint8_t count_in_block = 0;
+
+    /* 默认关闭。未由云端打开时不判定、不抬床，避免误触发 */
+    if (device_info->snore->enable == 0) {
+        device_info->snore->snore_state.triggered_flag = false;
+        return;
+    }
     
     // 统计当前5秒数据中，体动值为4的次数
     for (int i = 0; i < 5; i++) {
@@ -1204,104 +1082,6 @@ void data_display_task(void *pv)
     vTaskDelete(NULL);
 }
 
-int set_bc(uint32_t time_stamp, char *value, uint8_t switch_return, uint8_t switch_to_aliyun, char *return_value, uint16_t time_ms)
-{
-    if(sensor_upgrade_flag != 0)
-    {
-        printf("bc_sensor ota now,please wait\n");
-        return 0;
-    }
-
-    // printf("cmd:%s\n",value);
-    char pb[240] = {0};
-    char cmd[512] = {0};
-	uint16_t pb_len = sizeof(pb);
-	qs_pb_msg_state_raw_data m_pb_msg_en;    //这里理论上要用qs_pb_msg_cli_command，因此导致pb_len需要减去2(结构体多了uint32，4字节，压缩后还多2字节)
-    qs_pb_msg_state_raw_data *m_pb_msg_de = (qs_pb_msg_state_raw_data *)malloc(sizeof(qs_pb_msg_state_raw_data));
-    memset(m_pb_msg_de, 0, sizeof(qs_pb_msg_state_raw_data));
-
-	// char device_id[] = {"SU20001112"};   //xiugai
-	strcpy(m_pb_msg_en.device_id, device_id);
-	m_pb_msg_en.timestamp = time_stamp;
-	m_pb_msg_en.data_len = strlen(value);
-	m_pb_msg_en.data[0] = strlen(value);
-	m_pb_msg_en.data[1] = 0x00;
-	m_pb_msg_en.data[2] = 0x00;
-	m_pb_msg_en.data[3] = 0x00;
-
-    memcpy(m_pb_msg_en.data + 4, value, strlen(value));
-    qs_pb_state_raw_data_encode(&m_pb_msg_en, &pb[0], (size_t *)&pb_len);
-    // for (uint8_t i = 0; i < pb_len; i++)
-	// {
-	// 	printf("%x ", pb[i]);
-	// }
-	// printf("\n\r");
-
-    //组帧
-    cmd[0] = 0xAA;
-    cmd[1] = 0x55;
-    cmd[2] = 0x01;
-    cmd[3] = (uint8_t)(pb_len - 1);
-    cmd[4] = 0x34;
-	cmd[5] = 0x33;
-	cmd[6] = 0x04;
-    memcpy(cmd + 7, pb, pb_len-2);
-	uint16_t crc16 = crc16_compute((uint8_t const*)cmd, pb_len-2+7);
-	cmd[pb_len-2+7] = (uint8_t)(crc16 & 0xFF);
-	cmd[pb_len-2+8] = (uint8_t)((crc16 >> 8) & 0xFF);
-	// for (uint8_t i = 0; i < pb_len-2+9; i++)
-	// {
-	// 	printf("%x ", cmd[i]);
-	// }
-	// printf("\n\r");
-    if(switch_return == 0)
-    {
-        uart_write_bytes(UART_NUM_1, cmd, pb_len + 7);
-    }
-    else if(switch_return == 1)
-    {
-        pause_uart_task = false;
-        vTaskDelay(100 / portTICK_PERIOD_MS);
-        uart_flush(UART_NUM_1);
-        //vTaskDelay(100 / portTICK_PERIOD_MS);
-        uart_write_bytes(UART_NUM_1, cmd, pb_len + 7);
-        int rxBytes = uart_read_bytes(UART_NUM_1, uart_recbuff, RX_BUF_SIZE, time_ms / portTICK_RATE_MS);
-        if(rxBytes > 0)
-        {
-
-            if(strstr(value, "list"))
-            {
-                char *report = report_muilt_cmd_parse(uart_recbuff, rxBytes);  //返回睡眠报告列表
-                printf("in set bc report:\n%s\n", (report != NULL) ? report : "(null)");
-                if(return_value!=NULL && report != NULL)
-                {
-                    strcpy(return_value, (char *)report);
-                }
-                if (report != NULL)
-                {
-                    free(report);
-                }
-            }
-            else
-            {
-                memset(m_pb_msg_de, 0, sizeof(qs_pb_msg_state_raw_data));
-                qs_pb_state_raw_data_decode((char *)uart_recbuff+7, uart_recbuff[3] - 1, m_pb_msg_de);// qs_pb_state_raw_data_decode((char *)uart_recbuff+7, sizeof(uart_recbuff)-9, m_pb_msg_de);
-                if(return_value!=NULL)
-                {
-                    strcpy(return_value, (char *)m_pb_msg_de->data);
-                    // printf("In set bc return_value: %s\n",return_value);
-                }    
-                
-            }    
-        }
-        // uart_flush(UART_NUM_1);
-        // vTaskDelay(200 / portTICK_PERIOD_MS);
-        pause_uart_task = true;
-    }
-    free(m_pb_msg_de);
-    return 0;
-}
-
 #define SU2_OTA_CHUNK            128U
 #define SU2_OTA_DATA_PDU_LEN     0x83U
 #define SU2_OTA_ERASE_TIMEOUT_MS 12000U
@@ -1309,6 +1089,9 @@ int set_bc(uint32_t time_stamp, char *value, uint8_t switch_return, uint8_t swit
 #define SU2_OTA_FINISH_TIMEOUT_MS 5000U
 #define SU2_OTA_PKT_RETRY        5
 #define SU2_OTA_ERASE_RESTART    2
+#define SU2_OTA_RX_BUF           1024U
+
+static uint8_t *s_ota_rx;   /* 升级期间 su2_link 已暂停，ACK 由这里直接读 UART1 */
 
 const char *get_sensor_version(void)
 {
@@ -1407,7 +1190,7 @@ static esp_err_t su2_ota_tx_wait(const uint8_t *pdu, uint8_t size, uint8_t expec
     int total = 0;
     int k;
 
-    if (uart_recbuff == NULL) {
+    if (s_ota_rx == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     su2_ota_send_pdu(pdu, size);
@@ -1421,7 +1204,7 @@ static esp_err_t su2_ota_tx_wait(const uint8_t *pdu, uint8_t size, uint8_t expec
     to = pdMS_TO_TICKS(timeout_ms);
     while ((xTaskGetTickCount() - start) < to) {
         size_t avail = 0;
-        size_t room = (size_t)RX_BUF_SIZE - (size_t)total;
+        size_t room = (size_t)SU2_OTA_RX_BUF - (size_t)total;
         int n;
 
         if (room == 0U) {
@@ -1429,17 +1212,17 @@ static esp_err_t su2_ota_tx_wait(const uint8_t *pdu, uint8_t size, uint8_t expec
         }
         uart_get_buffered_data_len(UART_NUM_1, &avail);
         if (avail == 0U) {
-            n = uart_read_bytes(UART_NUM_1, uart_recbuff + total, 1,
+            n = uart_read_bytes(UART_NUM_1, s_ota_rx + total, 1,
                                 pdMS_TO_TICKS(20));
         } else {
             if (avail > room) {
                 avail = room;
             }
-            n = uart_read_bytes(UART_NUM_1, uart_recbuff + total, avail, 0);
+            n = uart_read_bytes(UART_NUM_1, s_ota_rx + total, avail, 0);
         }
         if (n > 0) {
             total += n;
-            if (su2_ota_parse_ack(uart_recbuff, total, expect_cmd, status, seq)) {
+            if (su2_ota_parse_ack(s_ota_rx, total, expect_cmd, status, seq)) {
                 return ESP_OK;
             }
         }
@@ -1448,7 +1231,7 @@ static esp_err_t su2_ota_tx_wait(const uint8_t *pdu, uint8_t size, uint8_t expec
         ESP_LOGW(TAG, "sensor ota: ack parse fail cmd=0x%02X rx=%d",
                  expect_cmd, total);
         for (k = 0; k < total && k < 24; k++) {
-            printf("%02X ", uart_recbuff[k]);
+            printf("%02X ", s_ota_rx[k]);
         }
         printf("\n");
         return ESP_ERR_NOT_FOUND;
@@ -1462,8 +1245,7 @@ static esp_err_t su2_ota_set_mode3(void)
     int i;
 
     for (i = 0; i < 10; i++) {
-        memset(rsp, 0, sizeof(rsp));
-        set_bc(device_info->utc.time_stamp, "set mode 3", 1, 0, rsp, 1500);
+        su2_cli_exec("set mode 3", rsp, sizeof(rsp), 1500);
         if (strncmp(rsp, "ok", 2) == 0) {
             ESP_LOGI(TAG, "sensor ota: set mode 3 ok");
             return ESP_OK;
@@ -1602,7 +1384,7 @@ esp_err_t sensor_ota_flash(const uint8_t *fw, size_t fw_len)
     esp_err_t err;
     char rsp[32];
 
-    if (fw == NULL || fw_len == 0 || uart_recbuff == NULL) {
+    if (fw == NULL || fw_len == 0) {
         return ESP_ERR_INVALID_ARG;
     }
     if (get_sleep_up_flag()) {
@@ -1614,23 +1396,30 @@ esp_err_t sensor_ota_flash(const uint8_t *fw, size_t fw_len)
     if (err != ESP_OK) {
         return err;
     }
+    s_ota_rx = heap_caps_malloc(SU2_OTA_RX_BUF, MALLOC_CAP_SPIRAM);
+    if (s_ota_rx == NULL) {
+        ESP_LOGE(TAG, "sensor ota: no memory for rx buffer");
+        su2_cli_exec("set mode 2", rsp, sizeof(rsp), 1500);
+        return ESP_ERR_NO_MEM;
+    }
 
     sensor_upgrade_flag = 1;
-    pause_uart_task = false;
+    su2_link_pause(true);
     vTaskDelay(1000 / portTICK_PERIOD_MS);
     uart_flush(UART_NUM_1);
     vTaskDelay(200 / portTICK_PERIOD_MS);
 
     err = su2_ota_transfer(fw, fw_len);
 
-    pause_uart_task = true;
+    su2_link_pause(false);
     sensor_upgrade_flag = 0;
+    free(s_ota_rx);
+    s_ota_rx = NULL;
 
     if (err == ESP_OK) {
         sensor_reboot_config();
     } else {
-        memset(rsp, 0, sizeof(rsp));
-        set_bc(device_info->utc.time_stamp, "set mode 2", 1, 0, rsp, 1500);
+        su2_cli_exec("set mode 2", rsp, sizeof(rsp), 1500);
         ESP_LOGE(TAG, "sensor ota fail, restore mode2 rsp=\"%.16s\"", rsp);
     }
     return err;
@@ -1682,199 +1471,174 @@ uint32_t find_report_time(char *report_name, uint8_t len)
     return report_tim;
 }
 
-void check_report_and_up_to_aliyun(void)
+/* ---------- 睡眠报告补传：只在 report_sync_task 里执行，一份一份串行 ---------- */
+#define REPORT_LIST_MAX         30
+#define REPORT_NAME_MAX         30
+#define REPORT_DONE_TIMEOUT_MS  15000               /* 报告可能不完整，超时也算本份结束 */
+#define REPORT_FETCH_MAX_MS     45000               /* 慢网兜底：超时后等队列清空最多到这里 */
+#define REPORT_FIRST_SYNC_MS    (35 * 1000)         /* 开机后首次补传 */
+#define REPORT_RETRY_MS         (30 * 1000)         /* 未校时/未联网时重试间隔 */
+#define REPORT_SYNC_PERIOD_MS   (10 * 60 * 1000)    /* 定时补传周期 */
+
+/* list 回复按行切成报告名（去掉 \r），返回条数 */
+static int report_parse_list(const char *text, char names[][REPORT_NAME_MAX], int max_n)
 {
-    //uint64_t start_time = esp_timer_get_time(); 
-    char return_value[1024] = {0};
-    char json_buff[512] = {0};
-    uint16_t offset = 0;
-    char temp[3] = {0};
-    char get_report_cmd1[] = "list";
-    char get_report_cmd2[] = "report 0";
-    uint8_t report_num = 0;
-    char report_name[30][30] = {0};  //报告列表
-    uint32_t report_time[30] = {0};   //报告对应的时间
-    uint8_t report_len[30] = {0};   //报告名长度
-    uint32_t current_time;
-    nvs_handle nvs_config_handler;
+    int n = 0;
 
-    memset(return_value, 0, 1024);
-    printf("get_report_cmd1\n");
-    set_bc(device_info->utc.time_stamp, get_report_cmd1, 1, 1, return_value, 1000);
-    // printf("\n \n \n cil = list :return_value =\n%s\nstrlen(return_value) = %d\n", return_value, strlen(return_value));
+    while (*text != '\0' && n < max_n) {
+        const char *eol = strchr(text, '\n');
+        size_t len = eol ? (size_t)(eol - text) : strlen(text);
 
-    if(strstr(return_value,"NONE"))
-    {
-        printf("no report, need't to up to aliyun\n");
+        while (len > 0 && text[len - 1] == '\r') {
+            len--;
+        }
+        if (len >= REPORT_NAME_MAX) {
+            len = REPORT_NAME_MAX - 1;
+        }
+        if (len > 0) {
+            memcpy(names[n], text, len);
+            names[n][len] = '\0';
+            n++;
+        }
+        if (eol == NULL) {
+            break;
+        }
+        text = eol + 1;
     }
-    else
-    { 
-        uint16_t len = strlen(return_value);
-        for(uint16_t i=0; i<len; i++)
-        {
-            report_len[report_num] ++ ;
-            // printf("report_len[%d] = %d, return_value[%d] = %c\n", report_num, report_len[report_num], i, return_value[i]);
-            if(return_value[i] == '\n')
-            {
-                report_num++;
-            } 
-            if (report_len[report_num] >= 28)
-            {
-                printf("report_len[%d] = %d, return_value[%d] = %c\n", report_num, report_len[report_num], i, return_value[i]);
-                report_len[report_num] = 28;
-                return_value[i] = '\n';
-                report_num++;
-                printf("Warning: %d 报告名超过了28个字节 设置为28\n", report_num);
-            }
-            if(report_num > 30)
-            {
-                report_num = 30;
-                printf("Warning: %d 报告数超过了30个 设置为0\n", report_num);
-            }
-        }
+    return n;
+}
 
-        printf("report has %d total\n", report_num);
+static void report_save_cursor(const char *report_name)
+{
+    nvs_handle h;
 
-        //分割报告名
-        for(uint16_t i=0; i<report_num; i++)
-        {
-            memcpy(report_name[i], return_value + offset, report_len[i] - 2);
-            offset += report_len[i] ;
-            //printf("report_name[%d] = %s\n", i, report_name[i]);
-            report_time[i] = find_report_time(report_name[i], strlen(report_name[i]));
-            //printf("report_time[%d] = %d\n",i, report_time[i]);
-        }
-        
-        printf("current report = %s\n",device_info->report);
-        //初始报告全部上报
-        if(strstr(device_info->report, "NONE"))
-        {
-            current_time = 0;
-            printf("Report is being updated ...\n");
-            
-            //发送具体数据
-            for(uint16_t i=0; i<report_num; i++)
-            {
-                printf("%s\n",report_name[i]);
-                memset(json_buff, 0, 512);
-                //发送报告名
-                sprintf(json_buff, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
-                                                                                        device_info->id,
-                                                                                        device_info->utc.time_stamp,
-                                                                                        report_name[i],
-                                                                                        report_name[i]);
-                printf("%s\n",json_buff);                                                                       
-                //
-                if(get_mqtt_status() && device_info->data_up_switch)
-                {
-                    if(mqtt_send_mutex == true)
-                    {
-                        mqtt_send_mutex = false;
-                        esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
-                        //vTaskDelay(1000 / portTICK_PERIOD_MS);
-                        mqtt_send_mutex = true;
-                    }
-                }
-                memcpy(temp, report_name[i], 2); 
-                //printf("%d\n",atoi(temp));
-                sprintf(get_report_cmd2, "report %d",atoi(temp));
-                printf("初始化全部上报111111.%s\n",get_report_cmd2);
-                if(current_time < report_time[i])
-                {
-                    //存储最新的报告名
-                    ESP_ERROR_CHECK(nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler));
-                    ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "report", report_name[i]));
-                    ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
-                    nvs_close(nvs_config_handler);
-                    memset(device_info->report,0,128);
-                    memcpy(device_info->report, report_name[i], strlen(report_name[i]));
-                    printf("recent report= %s\n", device_info->report);
-                    current_time = find_report_time(device_info->report, strlen(device_info->report));
-                    //current_time = report_time[i];
-                }
-
-                if(device_info->data_up_switch)
-                {
-                    if(sleep_up_flag == 1)
-                    {
-                        vTaskDelay(5 * 1000 / portTICK_PERIOD_MS);   //??隐患：在延时期间，报告上传指令1分钟结束，sleep_up_flag回到0，此时又接到云端上传指令
-                    }
-                    sleep_up_flag = 1;
-                    memset(json_report_name, 0, 32);
-                    strcpy(json_report_name, report_name[i]);
-                    set_bc(device_info->utc.time_stamp, get_report_cmd2, 0, 0, return_value, 100);   //发送读取report指令
-                    vTaskDelay(15*1000 / portTICK_PERIOD_MS);
-                    sleep_up_flag = 0;
-                }
-
-                //printf("current_time = %d\n",current_time);
-                //printf("report_time[%d] = %d\n",i,report_time[i]);
-            }  
-        }
-        //检测有无新报告，并上报
-        else
-        {
-            //printf("为什么没有进入新报告上传！ report_num = %d\n",report_num);
-            for(uint16_t i=0; i<report_num; i++)
-            {  
-                current_time = find_report_time(device_info->report, strlen(device_info->report));
-                printf("current_time = %d\n",current_time);
-                //printf("report_time[%d] = %d\n",i,report_time[i]);
-                if(current_time < report_time[i])
-                {
-                    sprintf(json_buff, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
-                                                                                        device_info->id,
-                                                                                        device_info->utc.time_stamp,
-                                                                                        report_name[i],
-                                                                                        report_name[i]);
-                    printf("%s\n",json_buff);
-                    //                                                                    
-                    if(get_mqtt_status()&& device_info->data_up_switch)
-                    {
-                        //if(mqtt_send_mutex == true)
-                        {
-                            mqtt_send_mutex = false;
-                            esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
-                            vTaskDelay(1000 / portTICK_PERIOD_MS);
-                            mqtt_send_mutex = true;
-                        }
-                    }
-
-                    memcpy(temp, report_name[i], 2);
-                    printf("uploading : %s\n",report_name[i]);
-                    //printf("%d\n",atoi(temp));
-                    sprintf(get_report_cmd2, "report %d",atoi(temp));
-                    printf("存储最新报告名2222222.%s\n",get_report_cmd2);
-
-                    // //存储最新的报告名
-                    ESP_ERROR_CHECK(nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler));
-                    ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "report", report_name[i]));
-                    ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
-                    nvs_close(nvs_config_handler);
-                    memset(device_info->report,0,128);
-                    memcpy(device_info->report, report_name[i], strlen(report_name[i]));
-
-                    if(device_info->data_up_switch)
-                    {
-                        if(sleep_up_flag == 1)
-                        {
-                            vTaskDelay(5* 1000 / portTICK_PERIOD_MS);
-                        }
-                        sleep_up_flag = 1;
-                        memset(json_report_name, 0, 32);
-                        strcpy(json_report_name, report_name[i]);
-                        set_bc(device_info->utc.time_stamp, get_report_cmd2, 0, 0, return_value, 200);
-                        vTaskDelay(5 * 1000 / portTICK_PERIOD_MS);
-                        set_bc(device_info->utc.time_stamp, get_report_cmd2, 0, 0, return_value, 1000);   //发送读取report指令
-                        sleep_up_flag = 0;
-                    }
-
-                } 
-            }
-        }
+    strlcpy(device_info->report, report_name, sizeof(device_info->report));
+    if (nvs_open("config_cfg", NVS_READWRITE, &h) != ESP_OK) {
+        return;
     }
-    //int64_t end_time = esp_timer_get_time();
-    //printf("check_report_and_up_to_aliyun time = %lld ms\n", (end_time - start_time)/1000);
+    nvs_set_str(h, "report", report_name);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void report_publish_header(const char *report_name)
+{
+    char json[160];
+
+    snprintf(json, sizeof(json), "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
+             device_info->id, device_info->utc.time_stamp, report_name, report_name);
+    sleep_report_publish(json);
+}
+
+/* 发 report N 后等本份结束：
+ * 最后一段(0x0c)已上报且队列空 → 完成；15s 到且队列空 → 报告不完整；45s → 慢网兜底 */
+static void report_fetch(const char *report_name, int report_index)
+{
+    char cmd[16];
+    TickType_t start;
+    TickType_t used;
+
+    sleep_up_flag = 1;
+    strlcpy(json_report_name, report_name, sizeof(json_report_name));
+    s_report_last_done = false;
+    snprintf(cmd, sizeof(cmd), "report %d", report_index);
+    printf("report start: %s (%s)\n", cmd, report_name);
+    su2_cli_fire(cmd);
+
+    start = xTaskGetTickCount();
+    while (1) {
+        used = xTaskGetTickCount() - start;
+        if (s_report_last_done && report_upload_idle()) {
+            printf("report done: %s\n", report_name);
+            break;
+        }
+        if (used >= pdMS_TO_TICKS(REPORT_DONE_TIMEOUT_MS) && report_upload_idle()) {
+            printf("report incomplete, timeout: %s\n", report_name);
+            break;
+        }
+        if (used >= pdMS_TO_TICKS(REPORT_FETCH_MAX_MS)) {
+            printf("report upload slow, left=%u: %s\n",
+                   (unsigned)uxQueueMessagesWaiting(s_report_up_queue), report_name);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    sleep_up_flag = 0;
+}
+
+/* 云端下发的 report N（MQTT 回调已发报告头并置 sleep_up_flag） */
+static void report_cli_up(void)
+{
+    if (report_cli_data[0] != 2) {
+        return;
+    }
+    report_cli_data[0] = 0;
+    report_fetch(cli_report_name, report_cli_data[1]);
+}
+
+/* 发 list，比 NVS 记录新的报告逐份补传；NVS 为 NONE 时全部补传；报告名里解析不出时间的跳过 */
+static void report_sync_new(void)
+{
+    char list[1024];
+    char names[REPORT_LIST_MAX][REPORT_NAME_MAX];
+    uint32_t last_ts = 0;
+    int count;
+
+    if (su2_cli_exec("list", list, sizeof(list), 1000) != ESP_OK) {
+        printf("list no reply\n");
+        return;
+    }
+    printf("report list:\n%s\n", list);
+    if (strstr(list, "NONE")) {
+        printf("no report\n");
+        return;
+    }
+    count = report_parse_list(list, names, REPORT_LIST_MAX);
+    if (strstr(device_info->report, "NONE") == NULL) {
+        last_ts = find_report_time(device_info->report, strlen(device_info->report));
+    }
+    printf("report list=%d, last=%s\n", count, device_info->report);
+
+    for (int i = 0; i < count; i++) {
+        uint32_t ts = find_report_time(names[i], strlen(names[i]));
+
+        if (ts == 0 || ts <= last_ts) {
+            continue;
+        }
+        report_publish_header(names[i]);
+        report_save_cursor(names[i]);
+        report_fetch(names[i], atoi(names[i]));
+        last_ts = ts;
+        report_cli_up();    /* 两份之间穿插处理云端 report N，不必等整批补传完 */
+    }
+}
+
+static bool report_sync_ready(void)
+{
+    return device_info->utc.flag && get_5s_flag && get_wifi_status() && get_mqtt_status()
+           && device_info->data_up_switch && !ota_now_flag && !sensor_upgrade_flag;
+}
+
+/* 常驻任务：每秒检查一次传感器是否需要初始化、云端 report N；开机 35s 后、之后每 10 分钟或收到 set mode 0 时补传 */
+static void report_sync_task(void *pv)
+{
+    TickType_t next_sync = xTaskGetTickCount() + pdMS_TO_TICKS(REPORT_FIRST_SYNC_MS);
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        sensor_link_init_poll();
+        report_cli_up();
+        if (get_mode_flag_config() != 0 && (int32_t)(xTaskGetTickCount() - next_sync) < 0) {
+            continue;
+        }
+        if (!report_sync_ready()) {
+            next_sync = xTaskGetTickCount() + pdMS_TO_TICKS(REPORT_RETRY_MS);
+            continue;
+        }
+        set_mode_flag_config(2);
+        report_sync_new();
+        next_sync = xTaskGetTickCount() + pdMS_TO_TICKS(REPORT_SYNC_PERIOD_MS);
+    }
 }
 
 //utc 获取任务
@@ -1916,10 +1680,10 @@ void utc_get_task(void *pv)
         sprintf(set_rtc_cmd, "set rtc %s", time_stamp_to_string);
         printf("[UTC] set_rtc_cmd = %s\n", set_rtc_cmd);
 
-        set_bc(device_info->utc.time_stamp, set_rtc_cmd, 1, 0, return_value, 100);
+        su2_cli_exec(set_rtc_cmd, return_value, sizeof(return_value), 300);
         set_rtc_flag = 1;
         vTaskDelay(1000 / portTICK_PERIOD_MS);
-        set_bc(device_info->utc.time_stamp, get_version_cmd, 1, 0, device_version, 100);
+        su2_cli_exec(get_version_cmd, device_version, sizeof(device_version), 300);
         printf("[UTC]  get_version_cmd= %s\n",device_version);
         if (device_version[0] != '\0') {
             sensor_ota_report_version_on_mqtt();
@@ -1971,12 +1735,12 @@ void utc_get_task(void *pv)
             memset(set_rtc_cmd,0,100);
             sprintf(set_rtc_cmd, "set rtc %s", time_stamp_to_string);
             printf("set_rtc_cmd\n");
-            set_bc(device_info->utc.time_stamp, set_rtc_cmd, 1, 0, return_value, 20);
+            su2_cli_exec(set_rtc_cmd, return_value, sizeof(return_value), 300);
             set_rtc_flag = 1;
             vTaskDelay(100 / portTICK_PERIOD_MS);
 
             memset(device_version,0,32);
-            set_bc(device_info->utc.time_stamp, get_version_cmd, 1, 0, device_version, 20);
+            su2_cli_exec(get_version_cmd, device_version, sizeof(device_version), 300);
             vTaskDelay(100 / portTICK_PERIOD_MS);
             printf("bc version = %s\n",device_version);
             if (device_version[0] != '\0') {
@@ -1990,168 +1754,98 @@ void utc_get_task(void *pv)
     }
     vTaskDelete(NULL);
 }
-// static uint8_t real_data_up_task_flag = 0;
+#define REALTIME_WAIT_MS        5000
+#define HEAP_LOG_PERIOD_MS      30000
 
-void real_data_up_task(void *pv)
+/* 内部 RAM 决定任务栈、TLS 能否申请成功；min 为开机以来最低值 */
+static void log_heap_usage(void)
 {
-    uint8_t* temp = (uint8_t*) malloc(512);  //缩减1024
-    if (temp == NULL) {
-        vTaskDelete(NULL);
+    printf("[HEAP] internal free=%u min=%u largest=%u | psram free=%u largest=%u | tasks=%u | stack_left realtime_up=%u report_up=%u | su2_crc_err=%u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+           (unsigned)uxTaskGetNumberOfTasks(),
+           (unsigned)uxTaskGetStackHighWaterMark(NULL),
+           s_report_up_task ? (unsigned)uxTaskGetStackHighWaterMark(s_report_up_task) : 0U,
+           (unsigned)su2_link_crc_errors());
+}
+
+/* 睡眠报告上传、ESP32 OTA、传感器升级期间不上报实时数据 */
+static void realtime_send(const char *topic, const char *json)
+{
+    if (!device_info->data_up_switch || sleep_up_flag || sensor_upgrade_flag || ota_now_flag) {
         return;
     }
-    static uint8_t cnt_5s = 0;
-    static int32_t ap_min_max = 0;
-    static int32_t ap_min_min = 0;
-    int32_t ap_min_temp = 0;
-    static uint8_t s_5s_cnt=20;
-    //while(1)
-    {
-        if(s_5s_cnt<20)
-        {
-            s_5s_cnt++;
-        }
-        if(sleep_up_flag == 1)
-        {
-            if(s_5s_cnt>11)
-            {
-                report_cli_up();
-                s_5s_cnt=0;
-            }
-        }
-        else
-        {
-            memset(temp, 0, 512);
-            /* ts：ESP 上报时刻；data.sensor_ts：传感器侧该条 5s 包时间戳，供云端对齐业务时间 */
-            sprintf((char *)temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":1,\"data\":{\"sensor_ts\":%d,\"heart\":%d,\"breath\":%d,\"status\":[%d,%d,%d,%d,%d]}}",
-                                                                                                            device_info->id,
-                                                                                                            device_info->utc.time_stamp,
-                                                                                                            (int)user_5s_sensor_info->timestamp,
-                                                                                                            user_5s_sensor_info->heartbeat,
-                                                                                                            user_5s_sensor_info->breathRate,
-                                                                                                            user_5s_sensor_info->status[0],
-                                                                                                            user_5s_sensor_info->status[1],
-                                                                                                            user_5s_sensor_info->status[2],
-                                                                                                            user_5s_sensor_info->status[3],
-                                                                                                            user_5s_sensor_info->status[4]);
-           // ESP_LOGI(TAG, "mqtt 5s payload(len=%u): %s", (unsigned)strlen((char *)temp), (char *)temp);
-//睡眠报告上传和传感器升级时时wifi不上传实时数据
-            if(get_mqtt_status() && device_info->data_up_switch && sleep_up_flag == 0 && sensor_upgrade_flag == 0)
-            {
-                if(mqtt_send_mutex == true)
-                {
-                    mqtt_send_mutex = false;
-                    esp_mqtt_client_publish(client, user_5s_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
-                    mqtt_send_mutex = true;
-                }
-            }
-//传感器升级时蓝牙不上传实时数据
-            if(get_ble_status() && device_info->data_up_switch && sensor_upgrade_flag == 0)
-            {
-                esp_ble_gatts_send_indicate(device_info->ble->gatts_if,
-                                            device_info->ble->conn_id,
-                                            device_info->ble->handle,
-                                            strlen((char *)temp), temp, false);
-            }
-
-            /* 每执行一次本任务 ≈ 一次 5s 上报节拍；累计 UP_RATIO_60S 次后再发 60s（约 12×5s≈60s）。
-             * 原先 cnt_5s 初值为 UP_RATIO_60S 且 cnt_5s=0 被注释，导致 cnt_5s>=12 恒成立，60s 与 5s 同频率误发。 */
-            cnt_5s++;
-            if (cnt_5s >= UP_RATIO_60S)
-            {
-                
-            /*
-                if((ap_min_min>user_60s_sensor_info->Mmin)||(ap_min_min==0))
-                {
-                    ap_min_min = user_60s_sensor_info->Mmin;
-                }
-                if((ap_min_max<user_60s_sensor_info->Mmin)||(ap_min_max==0))
-                {
-                    ap_min_max = user_60s_sensor_info->Mmin;
-                }
-                ap_min_temp = ap_min_min + (ap_min_max - ap_min_min)*0.1;       // 根据最小值和最大值之间的 10% 位置，计算一个新的阈值 (ap_min_temp)
-                //printf("AA%d\nBB%d\nCC%d\n",ap_min_min,ap_min_max,ap_min_temp);
-                if(ap_min_temp > user_60s_sensor_info->Mmin)    // 如果当前的最小压力值超过了这个阈值，且床垫当前处于"在床"状态 ，则切换床垫状态为"离床" (on_off_bed = 1)。
-                {
-                    if(user_60s_sensor_info->on_off_bed==0)
-                    {
-                        user_60s_sensor_info->on_off_bed = 1;
-                        //set_bc(device_info->utc.time_stamp, "reboot", 1, 0, NULL, 200);  
-                    }
-                }  
-             */            
-                memset(temp, 0, 512);
-                /* ts：ESP 上报时刻；data.sensor_ts：传感器侧该条 60s 包时间戳 */
-                sprintf((char *)temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":2,\"data\":{\"sensor_ts\":%d,\"bed\":%d,\"heart\":%d,\"breath\":%d,\"Mmin\":%d,\"Mmean\":%d,\"NSD\":%d,\"NPD\":%d,\"SBP\":%d,\"DBP\":%d}}",
-                                                                                                                device_info->id,
-                                                                                                                device_info->utc.time_stamp,
-                                                                                                                (int)user_60s_sensor_info->timestamp,
-                                                                                                                user_60s_sensor_info->on_off_bed,
-                                                                                                                user_60s_sensor_info->heartbeat,
-                                                                                                                user_60s_sensor_info->breath_rate,
-                                                                                                                user_60s_sensor_info->Mmin,
-                                                                                                                user_60s_sensor_info->Mmean,
-                                                                                                                user_60s_sensor_info->NSD,
-                                                                                                                user_60s_sensor_info->Npd,
-                                                                                                                user_60s_sensor_info->SBP,
-                                                                                                                user_60s_sensor_info->DBP);
-               // ESP_LOGI(TAG, "mqtt 60s payload(len=%u): %s", (unsigned)strlen((char *)temp), (char *)temp);
-
-            if(get_mqtt_status() && device_info->data_up_switch && sleep_up_flag == 0 && sensor_upgrade_flag == 0)
-            {
-                if(mqtt_send_mutex == true)
-                {
-                    mqtt_send_mutex = false;
-                    esp_mqtt_client_publish(client, user_60s_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
-                    mqtt_send_mutex = true;
-                }
-            
-            }
-
-                if(get_ble_status() && device_info->data_up_switch && sensor_upgrade_flag == 0)
-                {
-                    esp_ble_gatts_send_indicate(device_info->ble->gatts_if,
-                                                device_info->ble->conn_id,
-                                                device_info->ble->handle,
-                                                strlen((char *)temp), temp, false);
-                }
-                cnt_5s = 0;
-            }
-        
-        }      
-        //vTaskDelay(5000 / portTICK_PERIOD_MS);
-
+    if (get_mqtt_status()) {
+        esp_mqtt_client_enqueue(client, topic, json, strlen(json), 0, 0, true);
     }
-    free(temp);
-    vTaskDelete(NULL); 
+    if (get_ble_status()) {
+        esp_ble_gatts_send_indicate(device_info->ble->gatts_if,
+                                    device_info->ble->conn_id,
+                                    device_info->ble->handle,
+                                    strlen(json), (uint8_t *)json, false);
+    }
 }
 
-void report_data_up_task(void *pv)
+/* ts：ESP 上报时刻；data.sensor_ts：传感器侧该条包的时间戳，供云端对齐业务时间 */
+static void publish_5s_data(char *buf, size_t size)
 {
-// #if 0//BLE_TEST
-//     while(1)
-//     {
-//         bochuang_test();
-//         vTaskDelay(3000 / portTICK_PERIOD_MS);
-//     }
-// #else        
-    //while(device_info->utc.flag == false || get_5s_flag == false)
-    {
-        //vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
-    //vTaskDelay(30*1000 / portTICK_PERIOD_MS);
-    //while(1)
-    {
-        if(get_wifi_status() && get_mqtt_status() && ota_now_flag == 0 && sensor_upgrade_flag == 0)
-        {
-
-            check_report_and_up_to_aliyun();
-        }
-
-    }
-// #endif
-    vTaskDelete(NULL); 
+    snprintf(buf, size, "{\"id\":\"%s\",\"ts\":%d,\"type\":1,\"data\":{\"sensor_ts\":%d,\"heart\":%d,\"breath\":%d,\"status\":[%d,%d,%d,%d,%d]}}",
+             device_info->id,
+             device_info->utc.time_stamp,
+             (int)user_5s_sensor_info->timestamp,
+             user_5s_sensor_info->heartbeat,
+             user_5s_sensor_info->breathRate,
+             user_5s_sensor_info->status[0],
+             user_5s_sensor_info->status[1],
+             user_5s_sensor_info->status[2],
+             user_5s_sensor_info->status[3],
+             user_5s_sensor_info->status[4]);
+    realtime_send(user_5s_data_publish_topic, buf);
 }
 
+static void publish_60s_data(char *buf, size_t size)
+{
+    snprintf(buf, size, "{\"id\":\"%s\",\"ts\":%d,\"type\":2,\"data\":{\"sensor_ts\":%d,\"bed\":%d,\"heart\":%d,\"breath\":%d,\"Mmin\":%d,\"Mmean\":%d,\"NSD\":%d,\"NPD\":%d,\"SBP\":%d,\"DBP\":%d}}",
+             device_info->id,
+             device_info->utc.time_stamp,
+             (int)user_60s_sensor_info->timestamp,
+             user_60s_sensor_info->on_off_bed,
+             user_60s_sensor_info->heartbeat,
+             user_60s_sensor_info->breath_rate,
+             user_60s_sensor_info->Mmin,
+             user_60s_sensor_info->Mmean,
+             user_60s_sensor_info->NSD,
+             user_60s_sensor_info->Npd,
+             user_60s_sensor_info->SBP,
+             user_60s_sensor_info->DBP);
+    realtime_send(user_60s_data_publish_topic, buf);
+}
+
+/* 常驻任务：等 5s/60s 数据到达的通知再上报；最多等 5s，顺带打印内存日志 */
+static void realtime_up_task(void *pv)
+{
+    static char json[512];
+    TickType_t last_heap_log = 0;
+    uint32_t evt;
+
+    while (1) {
+        evt = 0;
+        xTaskNotifyWait(0, 0xFFFFFFFF, &evt, pdMS_TO_TICKS(REALTIME_WAIT_MS));
+        if (evt & REALTIME_EVT_5S) {
+            publish_5s_data(json, sizeof(json));
+        }
+        if (evt & REALTIME_EVT_60S) {
+            publish_60s_data(json, sizeof(json));
+        }
+        if ((xTaskGetTickCount() - last_heap_log) >= pdMS_TO_TICKS(HEAP_LOG_PERIOD_MS)) {
+            last_heap_log = xTaskGetTickCount();
+            log_heap_usage();
+        }
+    }
+}
 
 void twd_task(void *arg)
 {
@@ -2174,7 +1868,7 @@ void test_task(void *pv)
     while(0)
     {
         char return_value[1024] = {0};
-        set_bc(device_info->utc.time_stamp, "report", 1, 0, return_value, 1000);
+        su2_cli_exec("report", return_value, sizeof(return_value), 1000);
         // printf("%s\n",return_value);
         sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"%s\",\"back\":\"%s\"}", 
             device_info->id,
@@ -2195,7 +1889,7 @@ void test_task1(void)
     //while(1)
     {
         char return_value[1024] = {0};
-        set_bc(device_info->utc.time_stamp, "list", 1, 0, return_value, 1000);
+        su2_cli_exec("list", return_value, sizeof(return_value), 1000);
         // printf("%s\n",return_value);
         sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"%s\",\"back\":\"%s\"}", 
             device_info->id,
@@ -2209,49 +1903,6 @@ void test_task1(void)
 }
 
 TaskHandle_t utc_get_task_handle = NULL;
-TaskHandle_t real_data_up_task_handle = NULL;
-TaskHandle_t report_data_up_task_handle = NULL;
-void Task_scheduling(void *pv)
-{
-    //static uint8_t s_real_data_up_task_flag = 0;
-    //static uint8_t s_report_data_up_task = 0;
-    static uint8_t s_5s_Cnt = 115;
-    static uint8_t s_1s_Cnt = 5;
-    //xTaskCreatePinnedToCore(utc_get_task, "utc_get", 1024*5, NULL, 3, &utc_get_task_handle, 1);
-    vTaskDelay(10000 / portTICK_PERIOD_MS);     //10s 初始化时间、版本号、传感器 ：old：5s
-    while(1)
-    {
-        while(get_ota_now_flag()==1)
-        {
-            vTaskDelay(1000 / portTICK_PERIOD_MS);
-        }
-    //实时数据上报
-    if(s_1s_Cnt>4)
-    {
-        xTaskCreatePinnedToCore(real_data_up_task, "real_data_up", 1024*6, NULL, 4, &real_data_up_task_handle, 1);   
-        s_1s_Cnt=0;
-        s_5s_Cnt++;
-    }
-    
-    //报告数据上报
-    if(get_mode_flag_config() == 0 || s_5s_Cnt>119)
-    {
-        if(device_info->utc.flag == true && get_5s_flag == true)
-        {
-            set_mode_flag_config(2);
-            s_5s_Cnt=0;
-            xTaskCreatePinnedToCore(report_data_up_task, "report_data_up", 1024*10, NULL, 10, &report_data_up_task_handle, 1);//缩减2048*7
-            
-        }else{
-            s_5s_Cnt = 115; // 延迟30s
-        }
- 
-    }
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    s_1s_Cnt++;
-    //printf("s_5s_Cnt:%d\n",s_5s_Cnt);
-    }
-}
 
 void M_Ctr(uint8_t data);
 #include "driver/gpio.h"
@@ -2344,6 +1995,10 @@ void handle_snore_trigger(bool is_demo)
         params = &snore_parameters_demo;  // 使用演示参数
     } else {
         params = &device_info->snore->snore_parameters;  // 使用正常参数
+        if (device_info->snore->enable == 0) {
+            device_info->snore->snore_state.triggered_flag = false;
+            return;
+        }
     }
 
     // 如果未在干预中，则立即发送缓启动抬升命令,并记录时间
@@ -2539,6 +2194,8 @@ void ble_up_controlbox_data(uint8_t up_type) {
         return;
     }
 
+    // printf("床控上报 type=12 bytes=%u\n", (unsigned)raw_len);
+
     // BLE上报
     if(get_ble_status() && sensor_upgrade_flag == 0) {
         esp_ble_gatts_send_indicate(device_info->ble->gatts_if,
@@ -2661,6 +2318,12 @@ void mfp_datareceive_handler(uint8_t *p, uint16_t len)
             checkSum1 = g_Sync_RX.Syncdata.data[frame_len];
 
             if (checkSum == checkSum1 && g_Sync_RX.rawData[0] != 0) {
+                /* 打印校验通过的主控盒原始帧，便于对照 data_hex。长度 30～80，一行即可。 */
+                // printf("校验通过的主控盒原始帧: len=%u ", (unsigned)(frame_len + 3));
+                // for (uint16_t pi = 0; pi < frame_len + 3; pi++) {
+                //     printf("%02X ", g_Sync_RX.rawData[pi]);
+                // }
+                // printf("\n");
                 // 校验通过，保存到独立的解析缓冲区（带线程安全保护）
                 if (g_MFP_Parsed_Mutex != NULL && 
                     xSemaphoreTake(g_MFP_Parsed_Mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -2863,6 +2526,23 @@ static void handle_snore_trigger_task(void *arg)
 }
 
 
+/* 床控命令才打印。主控盒周期状态帧不走这里，避免刷屏。 */
+static void bed_cmd_log(const char *tag, const uint8_t *payload, uint8_t len)
+{
+    uint8_t n = len;
+    if (n > 32) {
+        n = 32;
+    }
+    // printf("%s len=%u ", tag, (unsigned)len);
+    // for (uint8_t i = 0; i < n; i++) {
+    //     printf("%02X ", payload[i]);
+    // }
+    // printf("\n");
+    (void)tag;
+    (void)payload;
+    (void)n;
+}
+
 /*
  *  解析MQTT/BLE 数据包
  *  data: AA010805010100000000f8XX
@@ -2898,7 +2578,8 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                                             "\"pwm\":%d,"
                                             "\"tmr\":%d,"
                                             "\"lastTriggeredTime\":%d,"
-                                            "\"isIntervening\":%d}}",             
+                                            "\"isIntervening\":%d,"
+                                            "\"enable\":%d}}",             
                                             device_info->id,
                                             device_info->utc.time_stamp,
                                             device_info->snore->snore_state.triggered_flag,                  
@@ -2909,7 +2590,8 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                                             device_info->snore->snore_parameters.pwm,
                                             device_info->snore->snore_parameters.tmr,
                                             device_info->snore->snore_state.last_triggered_time_s,
-                                            device_info->snore->snore_state.is_intervening);
+                                            device_info->snore->snore_state.is_intervening,
+                                            device_info->snore->enable);
                     
                     printf("mqtt put打鼾干预参数: %s\n", send_json_value);
 
@@ -2926,7 +2608,7 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                     }
                 }else if(data[4] == 0x02) // 主控盒参数查询
                 {
-                    // printf("查询主控盒参数\n");
+                    // printf("床控查询主控盒\n");
                     MFP_Cmd(data[4],1);
                 }else if(data[4] == 0x04) // 闹钟指令控制
                 {
@@ -2937,10 +2619,9 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 break;
 
             case 0x01:
-                // printf("按键控制 \r\n");
                 // 提取键值（注意是低字节在前）
                 key_value = (data[5] << 24) | (data[6] << 16) | (data[7] << 8) | data[8];
-                // printf("键值=0x%08X\n", key_value);
+                // printf("床控按键 key=0x%08X\n", (unsigned)key_value);
                 // 判断是否为指定键值
                 if (key_value == 0x00000040 || key_value == 0x00000008)
                 {
@@ -2949,9 +2630,12 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                     device_info->snore->snore_state.triggered_flag_demo = false;
                     device_info->snore->snore_state.is_intervening = false;
                     device_info->snore->snore_state.last_triggered_time_s = 0;
-                    // printf("清除打鼾干预状态\n");
+                    // printf("床控按键清除打鼾干预\n");
                 }
-                mfp_queue_push(&data[3], data[2], 2);       // 将数据放入队列
+                bed_cmd_log("床控入队", &data[3], data[2]);
+                if (!mfp_queue_push(&data[3], data[2], 2)) {
+                    // printf("床控入队失败\n");
+                }
                 break;
 
             case 0x02:
@@ -2979,8 +2663,12 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                 device_info->snore->snore_parameters.threshold     = data[10];       //打鼾包阈值
                 device_info->snore->snore_parameters.pwm           = data[11];
                 device_info->snore->snore_parameters.tmr           = data[12];
+                /* 阈值为 0 视为关闭；下发非 0 阈值才打开干预 */
+                device_info->snore->enable = (device_info->snore->snore_parameters.threshold == 0) ? 0 : 1;
 
-                printf("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",device_info->snore->snore_parameters.up_hold_time_s,
+                printf("snore: enable = %d, up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
+                                                                                                            device_info->snore->enable,
+                                                                                                            device_info->snore->snore_parameters.up_hold_time_s,
                                                                                                             device_info->snore->snore_parameters.threshold_5s,
                                                                                                             device_info->snore->snore_parameters.threshold,
                                                                                                             device_info->snore->snore_parameters.pwm,
@@ -2988,14 +2676,18 @@ int mqtt_ble_data_parser_cb(uint8_t *data)
                                                                                                             
                 ESP_ERROR_CHECK(nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler));                                                                         
                 ESP_ERROR_CHECK(nvs_set_blob(nvs_config_handler, "snore_param",  &device_info->snore->snore_parameters, sizeof(snore_parameters_t)));
+                ESP_ERROR_CHECK(nvs_set_u8(nvs_config_handler, "snore_en", device_info->snore->enable));
                 ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
                 nvs_close(nvs_config_handler);
                 break;
 
             case 0x04:
-            printf("停止命令 \r\n");
+                printf("床控停止\n");
                 mfp_tx_queue_clear();                       // 为了避免溢出导致未收到停止，清空队列
-                mfp_queue_push(&data[3], data[2], 2);       // 将数据放入队列
+                bed_cmd_log("床控入队", &data[3], data[2]);
+                if (!mfp_queue_push(&data[3], data[2], 2)) {
+                    // printf("床控入队失败\n");
+                }
                 break;
             case 0x05:
             printf("停止命令 \r\n");
@@ -3096,15 +2788,25 @@ void app_control_server(void)
     //一键配网
     xTaskCreatePinnedToCore(one_key_config_wifi_task, "one_key_config_wifi_task", 1024*2, NULL, 6, NULL, 1);   //缩减1024*2
     
-    //uart 数据处理（博创传感器）
-    xTaskCreatePinnedToCore(uart_data_parser_task, "uart_task", 1024*10, NULL, 5, &uart_handle, 1);//缩减2048*13
+    //睡眠报告上报、实时数据上报：须在串口任务之前创建，串口解析后直接入队/通知
+    s_report_up_queue = xQueueCreate(REPORT_UP_QUEUE_LEN, sizeof(report_up_job_t));
+    xTaskCreatePinnedToCore(report_up_task, "report_up", 1024*6, NULL, 5, &s_report_up_task, 1);
+    xTaskCreatePinnedToCore(realtime_up_task, "realtime_up", 1024*4, NULL, 4, &s_realtime_up_task, 1);
+    //报告补传与云端 report N：栈上有 list 缓冲(1K)、报告名表(0.9K)
+    xTaskCreatePinnedToCore(report_sync_task, "report_sync", 1024*8, NULL, 5, NULL, 1);
+
+    //博创传感器 UART1：su2_link 内建接收任务 su2_rx，解析出的数据交给 single_cmd_parse
+    static const su2_link_handlers_t su2_handlers = {
+        .on_frame = su2_on_frame,
+        .on_packet = single_cmd_parse,
+    };
+    su2_link_start(&su2_handlers);
     //utc 获取
     xTaskCreatePinnedToCore(utc_get_task, "utc_get", 1024*6, NULL, 3, NULL, 1);      //缩减4096*2   ok
     
     //系统控制任务（LED + 打鼾检测）- 量产必须保留
     xTaskCreatePinnedToCore(system_control_task, "sys_ctrl", 1024*2, NULL, 2, NULL, 1);
     
-    xTaskCreatePinnedToCore(Task_scheduling, "Task_scheduling", 1024*2, NULL, 6, NULL, 1);//缩减2048*7
     // xTaskCreatePinnedToCore(key_task, "key_task", 1024, NULL, 6, NULL, 1);//缩减2048*7
 
     xTaskCreate(MFP_DataReceive_task, "MFP_DataReceive_task", ECHO_TASK_STACK_SIZE, NULL, 10, NULL);     // mfp口的接收任务 1024*4

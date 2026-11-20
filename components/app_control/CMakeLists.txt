@@ -1,4 +1,4 @@
-idf_component_register(SRCS "app_control.c"
+idf_component_register(SRCS "app_control.c" "su2_link.c"
                     INCLUDE_DIRS "."  
                     "../common"
                     "../use_wifi"

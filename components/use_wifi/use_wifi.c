@@ -569,7 +569,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             {
                                 char return_value[1024] = {0};
                                 char escaped_back[1024] = {0};
-                                set_bc(device_info->utc.time_stamp, secondItem->valuestring, 1, 0, return_value, 1000);
+                                su2_cli_exec(secondItem->valuestring, return_value, sizeof(return_value), 1000);
                                 json_escape_back(escaped_back, sizeof(escaped_back), return_value);
                                 snprintf(temp, sizeof(temp), "{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"%s\",\"back\":\"%s\"}", 
                                     device_info->id,
@@ -587,7 +587,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             {
                                 char return_value[1024] = {0};
                                 char escaped_back[1024] = {0};
-                                set_bc(device_info->utc.time_stamp, secondItem->valuestring, 1, 0, return_value, 1000);
+                                su2_cli_exec(secondItem->valuestring, return_value, sizeof(return_value), 1000);
                                 json_escape_back(escaped_back, sizeof(escaped_back), return_value);
                                 snprintf(temp, sizeof(temp), "{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"%s\",\"back\":\"%s\"}", 
                                     device_info->id,
@@ -609,7 +609,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                 char escaped_back[1024] = {0};
                                 int ddss;
                                 int64_t start_time = esp_timer_get_time(); 
-                                set_bc(device_info->utc.time_stamp, secondItem->valuestring, 1, 0, return_value, 1000);
+                                su2_cli_exec(secondItem->valuestring, return_value, sizeof(return_value), 1000);
                                 int64_t end_time = esp_timer_get_time();
                                 printf("set bc time = %lld ms\n", (end_time - start_time)/1000);
                                 // printf("%s\n",return_value);

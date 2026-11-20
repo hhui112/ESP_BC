@@ -538,6 +538,7 @@ typedef struct {
 typedef struct {
     snore_parameters_t snore_parameters;
     snore_state_t snore_state;
+    uint8_t enable;                 // 打鼾干预开关：0 关闭，1 开启。默认关闭，避免误触发抬床
 } snore_intervention_t;
 
 
