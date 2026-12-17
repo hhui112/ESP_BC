@@ -80,6 +80,9 @@ uint8_t get_mqtt_status(void)
 void set_mqtt_status(uint8_t value)
 {
 	device_info->aliyun.flag = value;
+	/* 与 system_control_task 一致：低电平点亮，绿灯只跟 MQTT */
+	gpio_set_level(LED_RED, value ? 1 : 0);
+	gpio_set_level(LED_GREEN, value ? 0 : 1);
 }
 
 static qs_settings_aliyun_t m_aliyun;

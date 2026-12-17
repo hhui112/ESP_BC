@@ -26,18 +26,17 @@
 #define DATA_UP                                     1
 #define OTA_ON_OFF                                  1
 
-#define MY_WIFI_SSID                                "keeson-office"//"keeson-office"//"DS" // xmhdesktop
-#define MY_WIFI_PASSWD                              "Smartbed2025@"//"ksn88888"//"ds654321"  // 87632154
+#define MY_WIFI_SSID                                "7788"//"keeson-office"//"DS" // xmhdesktop
+#define MY_WIFI_PASSWD                              "77885522"//"ksn88888"//"ds654321"  // 87632154
 #define DEVEICE_ID                                  "KSPSBED00001057"
 /* 涂鸦 IoT（阿里云版）ProductKey，与控制台 ProductID 一致 */
 #define PRODUCT_KEY                                 "ixvaCaIfGla"
 #define DEVEICE_SECRET                              "a1b790f9378c139682c11dbef51de948"
-#define INIT_VERSION                                "BC_ESP_2026_2_4_0"//"PS_20230906_0_0_1"        old :BC_ESP_2023_0_1_5  news: BC_ESP_2025_1_0_1
+#define INIT_VERSION                                "BC_ESP_2026_2_4_4"//"PS_20230906_0_0_1"        old :BC_ESP_2023_0_1_5  news: BC_ESP_2025_1_0_1
 // #define CINFIG_VERSION                              "settingConfig_001" 
 
 #define UART1_TXD                                   (22)
 #define UART1_RXD                                   (26)
-#define RX_BUF_SIZE                                 (1024*10)   //缩减1024*8
 #define LED_BLUE                                    (19)
 #define LED_GREEN                                   (18) 
 #define LED_RED                                     (5)   

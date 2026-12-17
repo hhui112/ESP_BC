@@ -41,11 +41,13 @@
 #include "use_ota.h"
 #include "app_control.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT BIT1
 #define MAXIMUM_RETRY_WIFI (5)
-#define MAXIMUM_RETRY_SNTP (60)
+/* 两台服务器各等 15 秒。超过这个时间仍未对上就 sntp_restart，避免 30/60 秒加倍等待 */
+#define SNTP_RETRY_MS (40000)
 
 #define TUYA_MQTT_BROKER_PORT 1883
 /**
@@ -144,7 +146,10 @@ static void json_escape_back(char *dst, size_t dst_size, const char *src)
 
 int s_retry_num = 0;
 static int s_mqtt_retry_num = 0;
+/* 配网主动拆线期间为 1。下次 GOT_IP 清掉，之后的断开仍按失败上报 */
+static volatile uint8_t s_prov_mqtt_silent;
 static uint8_t s_sntp_started = 0;
+static esp_timer_handle_t s_sntp_retry_timer;
 static uint8_t s_mqtt_started_after_sntp = 0;
 static int s_mqtt_sub_cli_msg_id = -1;
 static EventGroupHandle_t s_wifi_event_group;
@@ -155,6 +160,11 @@ cJSON *pJsonRoot;
 cJSON *pCmdAdress;
 esp_mqtt_client_handle_t client;
 uint8_t wifi_link_event_id;
+
+void use_wifi_begin_prov_mqtt_silent(void)
+{
+    s_prov_mqtt_silent = 1;
+}
 
 wifi_config_t wifi_config = {
     .sta = {
@@ -167,10 +177,27 @@ wifi_config_t wifi_config = {
     },
 };
 
+/* 两台都没在 15 秒内应答时，lwIP 会把下一次等待翻倍。到点仍未对上就从头再请求 */
+static void sntp_retry_timer_cb(void *arg)
+{
+    (void)arg;
+    if (device_info != NULL && device_info->utc.flag) {
+        if (s_sntp_retry_timer != NULL) {
+            esp_timer_stop(s_sntp_retry_timer);
+        }
+        return;
+    }
+    ESP_LOGW(TAG, "SNTP 仍未对上，重新请求");
+    sntp_restart();
+}
+
 /* 获 IP 后立即 SNTP（IP 直连，避免 DNS 延迟）；同步成功回调里启动 MQTT */
 static void on_sntp_synced(struct timeval *tv)
 {
     (void)tv;
+    if (s_sntp_retry_timer != NULL) {
+        esp_timer_stop(s_sntp_retry_timer);
+    }
     if (device_info != NULL) {
         device_info->utc.flag = true;
     }
@@ -197,13 +224,25 @@ static void start_sntp_once(void)
     sntp_setserver(0, &ntp_addr);
 
     ip_addr_t ntp_addr2;
-    ipaddr_aton("114.118.7.163", &ntp_addr2); /* ntp1.aliyun.com 备用 */
+    ipaddr_aton("114.118.7.163", &ntp_addr2); /* ntp1.aliyun.com 备用，需 MAX_SERVERS>=2 */
     sntp_setserver(1, &ntp_addr2);
 
     setenv("TZ", "CST-8", 1);
     tzset();
     sntp_init();
-    ESP_LOGI(TAG, "SNTP started on GOT_IP (IP direct)");
+    if (s_sntp_retry_timer == NULL) {
+        const esp_timer_create_args_t retry_args = {
+            .callback = sntp_retry_timer_cb,
+            .name = "sntp_retry",
+        };
+        if (esp_timer_create(&retry_args, &s_sntp_retry_timer) != ESP_OK) {
+            ESP_LOGE(TAG, "SNTP 重试定时器创建失败");
+        }
+    }
+    if (s_sntp_retry_timer != NULL) {
+        esp_timer_start_periodic(s_sntp_retry_timer, (uint64_t)SNTP_RETRY_MS * 1000);
+    }
+    ESP_LOGI(TAG, "SNTP started on GOT_IP (IP direct, 2 servers)");
 }
 
 /* 解析 OTA upgrade 下行并启动 HTTPS 下载（兼容 data / params 字段） */
@@ -292,6 +331,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGI(TAG, "With Password: %s", (const char *)wifi_config.sta.password);
 
         esp_wifi_connect();
+        device_info->wifi.rssi = 0;
         set_wifi_status(WIFI_STATUS_RECONNECTING);
         if (++s_retry_num > 120) {
             ESP_LOGE(TAG, "WiFi reconnect timeout, rebooting...");
@@ -312,7 +352,13 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
         s_retry_num = 0;
+        /* 拆线已结束。这之后的 MQTT 断开是新连接自己的结果，要照常上报 */
+        s_prov_mqtt_silent = 0;
         ESP_LOGI(TAG, "connected");
+        {
+            wifi_ap_record_t ap;
+            device_info->wifi.rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+        }
         set_wifi_status(WIFI_STATUS_CONNECTED);
         start_sntp_once();
         /* 仅 HTTPS 下载 pause MQTT 时禁止 start；串口刷写阶段应允许重连 */
@@ -425,6 +471,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_DISCONNECTED:
         printf("MQTT_client have disconnected. s_mqtt_retry_num= %d\n",s_mqtt_retry_num);
         set_mqtt_status(0);
+        if (s_prov_mqtt_silent) {
+            ESP_LOGI(TAG, "配网拆线导致的 MQTT 断开，不报 mqttFail");
+            break;
+        }
         if(get_one_key_config_wifi_status())
         {
             wifi_link_event_id = mqtt_fail;
@@ -656,6 +706,18 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             printf("%s\n",temp);
                             esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
                        }
+                       else if (secondItem && strcmp(secondItem->valuestring, "reboot") == 0)
+                       {
+                            /* 先回执再重启，云端能看到命令已收到。延时 1 秒让这条 MQTT 离开板子 */
+                            snprintf(temp, sizeof(temp), "{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"%s\",\"back\":\"ok\"}",
+                                device_info->id,
+                                device_info->utc.time_stamp,
+                                secondItem->valuestring);
+                            printf("%s\n", temp);
+                            esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+                            vTaskDelay(1000 / portTICK_PERIOD_MS);
+                            esp_restart();
+                       }
                        
                     }else if(secondItem && strstr(secondItem->valuestring, "mcCli"))
                     {
@@ -781,6 +843,16 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     // 客户端遇到错误
     case MQTT_EVENT_ERROR:
         ESP_LOGE(TAG, "MQTT_EVENT_ERROR");
+        /* 内存申请失败时，10 秒重试不会把最大空闲块变大。重启重新排布内部 RAM。
+         * 0x4290：RSA/MPI 分配失败；0x7F00：SSL 缓冲分配失败。网络错误仍走原重连。 */
+        if (event->error_handle != NULL &&
+            event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+            int tls_err = event->error_handle->esp_tls_stack_err;
+            if (tls_err == 0x4290 || tls_err == 0x7F00) {
+                ESP_LOGE(TAG, "TLS alloc failed 0x%x, reboot", tls_err);
+                esp_restart();
+            }
+        }
         break;
     default:
         printf("Other event id:%d \n", event->event_id);

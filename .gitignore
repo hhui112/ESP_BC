@@ -1,2 +1,36 @@
 # 本地工具、历史固件、烧录物料，不进入源码仓库
 ESP_BC_TOOLS/
+
+# ESP-IDF 编译产物
+build/
+managed_components/
+dependencies.lock
+
+# 工程根目录误跑 cmake 的产物（idf.py 的输出在 build/ 里）
+CMakeFiles/
+compile_commands.json
+
+# 本地配置（保留 sdkconfig.defaults）
+sdkconfig
+sdkconfig.old
+
+# 烧录工具运行时日志与临时 bin
+flash_download_tool/logs/
+flash_download_tool/dl_temp/
+
+# 涂鸦三元组（DeviceSecret），不要入库
+ID/**/*.csv
+ID/**/*.bin
+
+# Python / 编辑器缓存
+__pycache__/
+*.py[cod]
+.cache/
+.idea/
+*.swp
+*~
+
+# 系统文件
+.DS_Store
+Thumbs.db
+Desktop.ini
