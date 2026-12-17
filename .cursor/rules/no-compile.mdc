@@ -1,0 +1,10 @@
+---
+description: 固件由用户自己编译，助手不要运行 idf.py build
+alwaysApply: true
+---
+
+# 不要编译
+
+- 不要运行 `idf.py build`、`idf.py flash`、`idf.py monitor`，也不要调用 ESP-IDF 的编译或烧录。
+- 改完代码后说明改了什么、目的和未在设备上验证的部分。
+- 编译、烧录和串口验证由用户自己做。
