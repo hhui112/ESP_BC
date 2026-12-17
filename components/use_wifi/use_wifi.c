@@ -333,6 +333,8 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         esp_wifi_connect();
         device_info->wifi.rssi = 0;
         set_wifi_status(WIFI_STATUS_RECONNECTING);
+        /* 从首次断网起 1 分钟仍无 IP 则给 SU2 断电 */
+        su2_pwr_on_net_down();
         if (++s_retry_num > 120) {
             ESP_LOGE(TAG, "WiFi reconnect timeout, rebooting...");
             esp_restart();
@@ -360,6 +362,11 @@ static void event_handler(void *arg, esp_event_base_t event_base,
             device_info->wifi.rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
         }
         set_wifi_status(WIFI_STATUS_CONNECTED);
+        /* 配网成功或断电后重新上电：清 SU2 初始化标志，等下一帧 hello 再 set addr/mode/rtc */
+        if (su2_pwr_on_net_up() || get_one_key_config_wifi_status()) {
+            sensor_reboot_config();
+            ESP_LOGI(TAG, "SU2 re-init after network up");
+        }
         start_sntp_once();
         /* 仅 HTTPS 下载 pause MQTT 时禁止 start；串口刷写阶段应允许重连 */
         if (client != NULL && !ota_mqtt_is_paused()) {

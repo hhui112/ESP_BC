@@ -12,6 +12,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "pb_decode.h"
 #include "keesoncloud.pb.h"
 #include "qs_protobuf.h"
@@ -336,6 +337,79 @@ void config_store_to_flash(void)
 	ESP_LOGI(TAG, "otaFlag= %d, version = %s", device_info->ota.flag, device_info->ota.running_version);
 }
 
+static esp_timer_handle_t s_su2_pwr_off_timer;
+static bool s_su2_pwr_is_on;
+
+static void su2_pwr_off_timer_cb(void *arg)
+{
+	(void)arg;
+	if (get_wifi_status() == WIFI_STATUS_CONNECTED) {
+		return;
+	}
+	ESP_LOGI(TAG, "SU2 offline for %d ms, power off", SU2_PWR_OFF_DELAY_MS);
+	su2_pwr_off();
+}
+
+/** 供电脚默认关闭，等拿到 IP 后再打开。 */
+static void su2_pwr_en_init(void)
+{
+	gpio_config_t io = {
+		.pin_bit_mask = (1ULL << SU2_PWR_EN_GPIO),
+		.mode = GPIO_MODE_OUTPUT,
+		.pull_up_en = GPIO_PULLUP_DISABLE,
+		.pull_down_en = GPIO_PULLDOWN_DISABLE,
+		.intr_type = GPIO_INTR_DISABLE,
+	};
+	gpio_config(&io);
+	gpio_set_level(SU2_PWR_EN_GPIO, 0);
+	s_su2_pwr_is_on = false;
+
+	const esp_timer_create_args_t args = {
+		.callback = su2_pwr_off_timer_cb,
+		.name = "su2_pwr_off",
+	};
+	ESP_ERROR_CHECK(esp_timer_create(&args, &s_su2_pwr_off_timer));
+	ESP_LOGI(TAG, "SU2 power GPIO%d init = 0 (off until network up)", SU2_PWR_EN_GPIO);
+}
+
+void su2_pwr_off(void)
+{
+	gpio_set_level(SU2_PWR_EN_GPIO, 0);
+	s_su2_pwr_is_on = false;
+	ESP_LOGI(TAG, "SU2 power GPIO%d = 0 (off)", SU2_PWR_EN_GPIO);
+}
+
+void su2_pwr_on(void)
+{
+	gpio_set_level(SU2_PWR_EN_GPIO, 1);
+	s_su2_pwr_is_on = true;
+	ESP_LOGI(TAG, "SU2 power GPIO%d = 1 (on)", SU2_PWR_EN_GPIO);
+}
+
+bool su2_pwr_on_net_up(void)
+{
+	bool cold_start = !s_su2_pwr_is_on;
+
+	if (s_su2_pwr_off_timer != NULL && esp_timer_is_active(s_su2_pwr_off_timer)) {
+		esp_timer_stop(s_su2_pwr_off_timer);
+	}
+	su2_pwr_on();
+	return cold_start;
+}
+
+void su2_pwr_on_net_down(void)
+{
+	if (!s_su2_pwr_is_on || s_su2_pwr_off_timer == NULL) {
+		return;
+	}
+	/* 重连会反复上报断网，计时中不重置 */
+	if (esp_timer_is_active(s_su2_pwr_off_timer)) {
+		return;
+	}
+	esp_timer_start_once(s_su2_pwr_off_timer, (uint64_t)SU2_PWR_OFF_DELAY_MS * 1000ULL);
+	ESP_LOGI(TAG, "SU2 power off scheduled in %d ms", SU2_PWR_OFF_DELAY_MS);
+}
+
 static void led_init(void)
 {
 	esp_rom_gpio_pad_select_gpio(LED_BLUE);    
@@ -356,6 +430,7 @@ void device_init(void)
 	param_config_init();
 	config_store_to_flash();
 	led_init();
+	su2_pwr_en_init();
 	print_nvs_usage();
 	//set_one_key_config_wifi_status(1);
 }

@@ -32,7 +32,16 @@
 /* 涂鸦 IoT（阿里云版）ProductKey，与控制台 ProductID 一致 */
 #define PRODUCT_KEY                                 "ixvaCaIfGla"
 #define DEVEICE_SECRET                              "a1b790f9378c139682c11dbef51de948"
-#define INIT_VERSION                                "BC_ESP_2026_2_4_4"//"PS_20230906_0_0_1"        old :BC_ESP_2023_0_1_5  news: BC_ESP_2025_1_0_1
+#define INIT_VERSION                                "BC_LCD_2026_2_0_3" /* 基于 BC_ESP_2026_2_4_4，增加圆形屏 */
+/*
+ * 1：UART2 给圆形屏（38400 8N1），不再收发 MFP 床控。
+ * 0：保持床控盒（38400 8E1）。屏和床控盒不能共用这一路 UART。
+ */
+#define BOARD_HAS_LCD                               1
+/** SU2 供电使能：高电平上电，GPIO12。复位时保持低，避免影响 Flash 电压strapping。 */
+#define SU2_PWR_EN_GPIO                             (12)
+/** 断网后延迟断电（毫秒） */
+#define SU2_PWR_OFF_DELAY_MS                        (60 * 1000)
 // #define CINFIG_VERSION                              "settingConfig_001" 
 
 #define UART1_TXD                                   (22)
@@ -569,6 +578,13 @@ typedef struct
 
 
 void device_init(void);
+
+void su2_pwr_off(void);
+void su2_pwr_on(void);
+/** 联网成功：取消断电计时并上电。返回 true 表示从断电变为上电，需要重新初始化 SU2。 */
+bool su2_pwr_on_net_up(void);
+/** 断网：已上电时从首次断网起计时，满 1 分钟仍未恢复则断电。 */
+void su2_pwr_on_net_down(void);
 
 uint8_t get_wifi_status(void);
 void set_wifi_status(uint8_t value);

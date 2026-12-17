@@ -176,7 +176,11 @@ void  Debug_printf_buff(uint8_t *buff ,uint16_t len)
 *   uart_write_bytes(ECHO_UART_PORT_NUM, g_Sync_TX.rawData, g_Sync_TX.Syncdata.length+3);
 */
 void mfp_dateSend(void)
-{   
+{
+#if BOARD_HAS_LCD
+     /* 圆形屏占用 UART2，床控发送会冲掉屏的应答 */
+     return;
+#endif
      printf("mfp_dateSend\n");
     // Debug_printf_buff(g_Sync_TX.rawData,g_Sync_TX.Syncdata.length+3);
     uart_flush(ECHO_UART_PORT_NUM);
@@ -189,6 +193,11 @@ void mfp_dateSend(void)
 
 void uart_mfp_send(const uint8_t *data, size_t len)
 {
+#if BOARD_HAS_LCD
+    (void)data;
+    (void)len;
+    return;
+#endif
     gpio_set_level(UART_CTR, 0);
     vTaskDelay(pdMS_TO_TICKS(2));
     uart_write_bytes(ECHO_UART_PORT_NUM, (const char *)data, len);

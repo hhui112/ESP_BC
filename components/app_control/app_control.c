@@ -28,6 +28,7 @@
 #include "driver/gpio.h"
 #include "use_mfp.h"
 #include "use_ota.h"
+#include "lcd_panel.h"
 
 // ==================== 调试配置开关 ====================
 // 量产时将下面的宏改为 0，调试时改为 1
@@ -433,6 +434,7 @@ static void sleep_summary_parse(uint8_t *value, uint16_t len)
         return;
     }
     if (qs_pb_sleep_cycle_repo_decode((char *)value, len, m) == QS_SUCCESS) {
+        lcd_panel_set_sleep_score((m->sleep_quality > 100) ? 100 : (uint8_t)m->sleep_quality);
         snprintf(json, sizeof(json), "{\"id\":\"%s\",\"ts\":%d,\"type\":5,\"report\":\"%s\",\"data\":{\"calResult\":%d,\"startTime\":%d,\"totalSleepTime\":%d,\"sleepEfficiency\":%d,\"sleepQuality\":%d,\"turnoverTimes\":%d,\"sleepLatency\":%d,\"offBedTimes\":%d,\"cRSD\":%d,\"slop1\":%d,\"slop2\":%d,\"osaTimes\":%d,\"avgSA\":%d,\"maxSA\":%d}}",
                  device_info->id, device_info->utc.time_stamp, json_report_name,
                  m->cal_result, m->start_time, m->total_sleep_time, m->sleep_efficiency,
@@ -1470,6 +1472,13 @@ static void handle_snore_trigger(bool is_demo)
         st->triggered_flag = false;
         return;
     }
+#if BOARD_HAS_LCD
+    /* UART2 已接圆形屏，抬床命令会写乱屏幕 */
+    (void)params;
+    snore_clear_trigger(is_demo);
+    return;
+#endif
+
     if (!st->is_intervening) {
         /* 闹钟指令后 120s 内不执行新打鼾干预 */
         if ((uint32_t)(xTaskGetTickCount() / pdMS_TO_TICKS(1000)) < snore_blocked_until_s) {
@@ -1618,7 +1627,11 @@ static void MFP_DataReceive_task(void *arg)
         .baud_rate = 38400,
         .data_bits = UART_DATA_8_BITS,
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
-        .parity = UART_PARITY_EVEN,
+#if BOARD_HAS_LCD
+        .parity = UART_PARITY_DISABLE,                  /* 圆形屏 8N1 */
+#else
+        .parity = UART_PARITY_EVEN,                     /* 床控盒 8E1 */
+#endif
         .stop_bits = UART_STOP_BITS_1
     };
 
@@ -1647,7 +1660,13 @@ static void MFP_DataReceive_task(void *arg)
                 printf("MFP_U2 UART_DATA read_bytes=%d (buf_max=%d)\n", (int)event.size, BUF_SIZE);
 #endif
                 uart_read_bytes(ECHO_UART_PORT_NUM, dtmp, event.size, portMAX_DELAY);
+#if BOARD_HAS_LCD
+                if (lcd_panel_on_rx(dtmp, event.size)) {
+                    break;
+                }
+#else
                 mfp_datareceive_handler(dtmp,event.size);
+#endif
                // ESP_LOGI(TAG, "[DATA EVT]:");
                 //uart_write_bytes(ECHO_UART_PORT_NUM, (const char*) dtmp, event.size);
                 break;
