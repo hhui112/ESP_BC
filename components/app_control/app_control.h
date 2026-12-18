@@ -58,6 +58,8 @@ uint8_t get_ota_now_flag(void);
 void ota_release_business_tasks(void);
 void set_report_cli(uint8_t data1,uint8_t data2);
 void set_cli_report_name(char* data,char len);
+/* 报告名必须是一行「序号 + YYYY-MM-DD HH:MM:SS + 编号」。含换行或分隔符错位时返回 false */
+bool report_name_ok(const char *name);
 uint8_t get_devic_id_flag(void);
 void sensor_reboot_config(void);
 const char *get_sensor_version(void);

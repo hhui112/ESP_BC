@@ -130,6 +130,16 @@ static void deliver(uint8_t topic, uint8_t *payload, uint16_t len)
     }
 }
 
+static bool s_packet_open;
+
+/* 丢掉正在拼的多帧。校验失败或被单帧打断后，后面的续帧不能再接到半包上 */
+static void packet_reset(void)
+{
+    s_packet_len = 0;
+    s_packet_overflow = false;
+    s_packet_open = false;
+}
+
 static void packet_add(const uint8_t *data, size_t len)
 {
     if (s_packet_len + len > SU2_PACKET_MAX) {
@@ -146,6 +156,7 @@ static void reassemble(uint8_t *f)
     uint8_t body = f[3];
 
     if ((ctl & 0xF0) == 0) {
+        packet_reset();
         if (body > 0) {
             deliver(f[6], f + 7, body - 1);
         }
@@ -155,9 +166,14 @@ static void reassemble(uint8_t *f)
         s_packet_topic = f[6];
         s_packet_len = 0;
         s_packet_overflow = false;
+        s_packet_open = true;
         if (body > 0) {
             packet_add(f + 7, body - 1);
         }
+        return;
+    }
+    /* 没收到首帧就来的续帧直接丢，避免接到上一次没拼完的数据上 */
+    if (!s_packet_open) {
         return;
     }
     packet_add(f + 6, body);
@@ -169,18 +185,21 @@ static void reassemble(uint8_t *f)
     } else {
         deliver(s_packet_topic, s_packet, (uint16_t)s_packet_len);
     }
-    s_packet_len = 0;
-    s_packet_overflow = false;
+    packet_reset();
 }
 
-static void handle_frame(uint8_t *f, uint16_t total)
+/* 校验失败返回 false。调用方只往后挪 1 字节重新找帧头，不用这帧里的字节 */
+static bool handle_frame(uint8_t *f, uint16_t total)
 {
     uint16_t crc = crc16_compute(f, total - 2);
     uint16_t got = (uint16_t)(f[total - 2] | (f[total - 1] << 8));
 
     if (crc != got) {
         s_crc_err++;
-        ESP_LOGW(TAG, "crc error #%u ctl=0x%02X topic=0x%02X", (unsigned)s_crc_err, f[2], f[6]);
+        ESP_LOGW(TAG, "crc error #%u ctl=0x%02X topic=0x%02X, drop",
+                 (unsigned)s_crc_err, f[2], f[6]);
+        packet_reset();
+        return false;
     }
     if (s_device_id[0] == '\0' && total >= 19) {
         memcpy(s_device_id, &f[9], 10);
@@ -188,6 +207,7 @@ static void handle_frame(uint8_t *f, uint16_t total)
         ESP_LOGI(TAG, "device_id=%s", s_device_id);
     }
     reassemble(f);
+    return true;
 }
 
 static size_t take_frame(uint8_t *buf, size_t len)
@@ -205,7 +225,9 @@ static size_t take_frame(uint8_t *buf, size_t len)
     if (i + total > len) {
         return i;
     }
-    handle_frame(buf + i, (uint16_t)total);
+    if (!handle_frame(buf + i, (uint16_t)total)) {
+        return i + 1;
+    }
     return i + total;
 }
 
@@ -216,6 +238,7 @@ static void feed(const uint8_t *data, size_t len)
     if (s_stream_len + len > SU2_STREAM_MAX) {
         ESP_LOGW(TAG, "stream overflow, drop %u", (unsigned)s_stream_len);
         s_stream_len = 0;
+        packet_reset();
     }
     memcpy(s_stream + s_stream_len, data, len);
     s_stream_len += len;
@@ -233,7 +256,7 @@ static void rx_task(void *pv)
     while (1) {
         if (s_paused) {
             s_stream_len = 0;
-            s_packet_len = 0;
+            packet_reset();
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -313,6 +336,16 @@ esp_err_t su2_cli_exec(const char *cmd, char *rsp, size_t rsp_len, uint32_t time
     if (xSemaphoreTake(s_cli_mtx, pdMS_TO_TICKS(SU2_CLI_LOCK_MS)) != pdTRUE) {
         ESP_LOGW(TAG, "cli busy: %s", cmd);
         return ESP_ERR_TIMEOUT;
+    }
+
+    /* list 前丢掉串口里还没拆完的字节。少收一次实时数据，避免半帧和 hello 夹进报告名 */
+    if (strcmp(cmd, "list") == 0) {
+        s_paused = true;
+        vTaskDelay(pdMS_TO_TICKS(60));
+        uart_flush_input(SU2_UART);
+        s_stream_len = 0;
+        packet_reset();
+        s_paused = false;
     }
 
     xSemaphoreTake(s_cli_done, 0);
