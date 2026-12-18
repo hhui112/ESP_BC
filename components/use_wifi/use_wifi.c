@@ -586,7 +586,16 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                             secondItem = cJSON_GetObjectItem(firstItem, "cmd");   
                             if(secondItem && strstr(secondItem->valuestring, "report "))
                             {
-                                if(get_sleep_up_flag() == 1)
+                                /* 云端带回的名字若含换行或时间错位，不再写回睡眠报告 */
+                                if (!report_name_ok(secondItem->valuestring + 7))
+                                {
+                                    snprintf(temp, sizeof(temp),
+                                             "{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"report\",\"back\":\"report name invalid\"}",
+                                             device_info->id,
+                                             device_info->utc.time_stamp);
+                                    esp_mqtt_client_publish(client, user_cli_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+                                }
+                                else if(get_sleep_up_flag() == 1)
                                 {
                                     sprintf(temp,"{\"id\":\"%s\",\"ts\":%d,\"cmd\":\"%s\",\"back\":\"report uping now,wait two min again\"}", 
                                     device_info->id,

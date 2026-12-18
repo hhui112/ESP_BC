@@ -1066,10 +1066,34 @@ static int report_parse_list(const char *text, char names[][REPORT_NAME_MAX], in
     return n;
 }
 
+/* 坏名字或被折到一天以后的时间不能写入游标，否则新报告会一直被当成已经传过 */
+static bool report_cursor_time_ok(const char *report_name, uint32_t *ts_out)
+{
+    uint32_t ts;
+    uint32_t now;
+
+    if (!report_name_ok(report_name)) {
+        return false;
+    }
+    ts = find_report_time((char *)report_name, (uint8_t)strlen(report_name));
+    now = device_info->utc.time_stamp;
+    if (ts == 0 || (now > 1262304000UL && ts > now + 24UL * 3600UL)) {
+        return false;
+    }
+    if (ts_out != NULL) {
+        *ts_out = ts;
+    }
+    return true;
+}
+
 static void report_save_cursor(const char *report_name)
 {
     nvs_handle h;
 
+    if (!report_cursor_time_ok(report_name, NULL)) {
+        printf("report cursor not saved\n");
+        return;
+    }
     strlcpy(device_info->report, report_name, sizeof(device_info->report));
     if (nvs_open("config_cfg", NVS_READWRITE, &h) != ESP_OK) {
         return;
@@ -1077,6 +1101,50 @@ static void report_save_cursor(const char *report_name)
     nvs_set_str(h, "report", report_name);
     nvs_commit(h);
     nvs_close(h);
+}
+
+/* 末尾 23 字符必须是 YYYY-MM-DD HH:MM:SS xxx，且整行只有数字、空格、减号、冒号。
+   换行、回车，或冒号被改成数字，都会在这里被拒绝，不再发给云端。 */
+bool report_name_ok(const char *name)
+{
+    size_t len;
+    size_t i;
+    const char *t;
+    int month;
+    int day;
+
+    if (name == NULL) {
+        return false;
+    }
+    len = strlen(name);
+    if (len < 23 || len > 64) {
+        return false;
+    }
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+
+        if (!((c >= '0' && c <= '9') || c == ' ' || c == '-' || c == ':')) {
+            return false;
+        }
+    }
+    t = name + len - 23;
+    if (t[4] != '-' || t[7] != '-' || t[10] != ' ' || t[13] != ':' || t[16] != ':' || t[19] != ' ') {
+        return false;
+    }
+    for (i = 0; i < 23; i++) {
+        if (i == 4 || i == 7 || i == 10 || i == 13 || i == 16 || i == 19) {
+            continue;
+        }
+        if (t[i] < '0' || t[i] > '9') {
+            return false;
+        }
+    }
+    month = (t[5] - '0') * 10 + (t[6] - '0');
+    day = (t[8] - '0') * 10 + (t[9] - '0');
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+        return false;
+    }
+    return find_report_time((char *)name, (uint8_t)len) != 0;
 }
 
 /* 逐字节打出报告名。冒号是 3A，数字 6 是 36，用来确认 list 原文里的时间有没有变成 6。 */
@@ -1096,6 +1164,11 @@ static bool report_publish_header(const char *report_name)
 {
     char json[160];
 
+    if (!report_name_ok(report_name)) {
+        printf("report name rejected\n");
+        report_name_dump("reject", report_name);
+        return false;
+    }
     report_name_dump("upload", report_name);
     snprintf(json, sizeof(json), "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
              device_info->id, device_info->utc.time_stamp, report_name, report_name);
@@ -1170,8 +1243,15 @@ static bool report_sync_new(void)
         return true;
     }
     count = report_parse_list(list, names, REPORT_LIST_MAX);
+    /* 已存的坏游标不参与比较。合格报告会再传一轮，成功后游标改回最新的合格名字 */
     if (strstr(device_info->report, "NONE") == NULL) {
-        last_ts = find_report_time(device_info->report, strlen(device_info->report));
+        uint32_t saved_ts = 0;
+
+        if (report_cursor_time_ok(device_info->report, &saved_ts)) {
+            last_ts = saved_ts;
+        } else if (device_info->report[0] != '\0') {
+            printf("report cursor ignored\n");
+        }
     }
     printf("report list=%d, last=%s\n", count, device_info->report);
 
@@ -1179,9 +1259,12 @@ static bool report_sync_new(void)
         uint32_t ts;
 
         report_name_dump("list", names[i]);
-        ts = find_report_time(names[i], strlen(names[i]));
-
-        if (ts == 0 || ts <= last_ts) {
+        /* 名字里有换行或时间分隔符错了就不发。游标不动，下轮 list 正常后再传 */
+        if (!report_cursor_time_ok(names[i], &ts)) {
+            printf("report name bad, skip\n");
+            continue;
+        }
+        if (ts <= last_ts) {
             continue;
         }
         /* 头或正文没进 MQTT 就停。不写游标，后面更新的报告也不能先记，否则这份会被跳过 */
