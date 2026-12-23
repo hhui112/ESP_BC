@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "use_uart.h"
 #include "common.h"
 
@@ -58,7 +59,8 @@ void uart1_config(int txd_pin, int rxd_pin)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_APB,
     };
-    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, BUF_SIZE, BUF_SIZE, 0, NULL, 0));
+    /* RX 4KB：报告多帧连发时，接收任务短暂忙于解析也不丢字节 */
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, BUF_SIZE * 4, BUF_SIZE, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &uart_config));
     uart_set_pin(UART_NUM_1, txd_pin, rxd_pin, ECHO_TEST_RTS, ECHO_TEST_CTS);
 }
@@ -136,18 +138,6 @@ unsigned char rxCalcCheckSum(void)
 	}
 	return sum;
 }
-unsigned char syncCalcCheckSum(void)
-{
-	uint16_t i;
-	uint8_t sum;
-	sum = 0xff;
-	for (i = 0; i < ((uint16_t)2 + (uint16_t)g_Sync_TX.Syncdata.length); i++)
-	{
-		sum -= g_Sync_TX.rawData[i];
-	}
-	//printf("sum = %d \r\n",sum);
-	return sum;
-}
 uint8_t syncCalcCheckSum_mfpqueue(const uint8_t *data, uint8_t len)
 {
     uint8_t sum = 0xFF;
@@ -170,36 +160,32 @@ void  Debug_printf_buff(uint8_t *buff ,uint16_t len)
 }
 
 
-/*  
-*   封装的 mfp发送函数，使用全局变量进行发送，需将要发送的数据填入全局变量中
-*   uart_write_bytes(ECHO_UART_PORT_NUM, g_Sync_TX.rawData, g_Sync_TX.Syncdata.length+3);
-*/
-void mfp_dateSend(void)
-{   
-     printf("mfp_dateSend\n");
-    // Debug_printf_buff(g_Sync_TX.rawData,g_Sync_TX.Syncdata.length+3);
-    uart_flush(ECHO_UART_PORT_NUM);
-    gpio_set_level(UART_CTR, 0);
-    vTaskDelay(1 / portTICK_PERIOD_MS);
-    uart_write_bytes(ECHO_UART_PORT_NUM, g_Sync_TX.rawData, g_Sync_TX.Syncdata.length+3);
-    uart_wait_tx_done(ECHO_UART_PORT_NUM, pdMS_TO_TICKS(10));
-    gpio_set_level(UART_CTR, 1);
-}
-
+/* 目的：床控和打鼾都走这一处下发。方向脚切换、写出和发完等待只保留这一份。 */
 void uart_mfp_send(const uint8_t *data, size_t len)
 {
+    int written;
+    esp_err_t wait_err;
+    size_t i;
+
     gpio_set_level(UART_CTR, 0);
-    vTaskDelay(pdMS_TO_TICKS(2));
-    uart_write_bytes(ECHO_UART_PORT_NUM, (const char *)data, len);
-    uart_wait_tx_done(ECHO_UART_PORT_NUM, pdMS_TO_TICKS(30));
+    /* 目的：100 Hz 节拍下 pdMS_TO_TICKS(2) 为 0，改用微秒延时等待收发器切换 */
+    esp_rom_delay_us(5000);
+    written = uart_write_bytes(ECHO_UART_PORT_NUM, (const char *)data, len);
+    wait_err = uart_wait_tx_done(ECHO_UART_PORT_NUM, pdMS_TO_TICKS(30));
+    esp_rom_delay_us(5000);
     gpio_set_level(UART_CTR, 1);
-    vTaskDelay(pdMS_TO_TICKS(2));
+    esp_rom_delay_us(5000);
     // 切回RX模式后，清空接收缓冲区，避免回波或残留数据
     //vTaskDelay(pdMS_TO_TICKS(1));
     //uart_flush_input(ECHO_UART_PORT_NUM);
-    
-    // 打印发送的数据
-    // printf("[MFP_TX] ");for(int i = 0; i < len; i++){printf("%02X ",data[i]);}printf("\n");
+
+    /* 目的：确认床控、打鼾命令是否从 UART2 写出。周期状态帧不经过这里。 */
+    printf("[MFP_TX] len=%u written=%d wait=%s data=",
+           (unsigned)len, written, esp_err_to_name(wait_err));
+    for (i = 0; i < len; i++) {
+        printf("%02X ", data[i]);
+    }
+    printf("\n");
 }
 
 

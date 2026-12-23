@@ -80,6 +80,9 @@ uint8_t get_mqtt_status(void)
 void set_mqtt_status(uint8_t value)
 {
 	device_info->aliyun.flag = value;
+	/* 与 system_control_task 一致：低电平点亮，绿灯只跟 MQTT */
+	gpio_set_level(LED_RED, value ? 1 : 0);
+	gpio_set_level(LED_GREEN, value ? 0 : 1);
 }
 
 static qs_settings_aliyun_t m_aliyun;
@@ -154,6 +157,7 @@ void param_config_init(void)
 	device_info->snore->snore_parameters.pwm = SNORING_PWM;
 	device_info->snore->snore_parameters.tmr = SNORING_TMR;
 	device_info->snore->snore_state.block_size = 24;
+	device_info->snore->enable = 0;		// 默认关闭，NVS 无记录时不自动抬床
 	//固件版本设置
 	memcpy(device_info->ota.running_version, INIT_VERSION, strlen(INIT_VERSION));
 
@@ -227,6 +231,17 @@ void config_store_to_flash(void)
         {
             ESP_LOGI(TAG, "snore param loaded from flash");
         }
+        /* 开关单独存放。旧固件没有该键，读不到就保持关闭，不沿用以前默认开启的行为 */
+        {
+            uint8_t snore_en = 0;
+            esp_err_t en_err = nvs_get_u8(nvs_config_handler, "snore_en", &snore_en);
+            if (en_err == ESP_OK) {
+                device_info->snore->enable = snore_en ? 1 : 0;
+            } else {
+                device_info->snore->enable = 0;
+                ESP_ERROR_CHECK(nvs_set_u8(nvs_config_handler, "snore_en", 0));
+            }
+        }
 		// memcpy(device_info->wifi.one_key_config.ssid, "kakakaka", 9);
 		// memcpy(device_info->wifi.one_key_config.passwd, "77885522", 9);
 
@@ -269,7 +284,8 @@ void config_store_to_flash(void)
 		// strcpy(device_info->report,"29 2023-12-31 13:13:51 559");
 
 		ESP_LOGI(TAG, "report= %s", device_info->report); 
-		printf("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
+		printf("snore: enable = %d, up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
+																									device_info->snore->enable,
 																									device_info->snore->snore_parameters.up_hold_time_s,
 																									device_info->snore->snore_parameters.threshold_5s,
 																									device_info->snore->snore_parameters.threshold,
@@ -287,7 +303,9 @@ void config_store_to_flash(void)
 
 		ESP_LOGI(TAG, "write default snore param to flash...");
         ESP_ERROR_CHECK(nvs_set_blob(nvs_config_handler, "snore_param",  &device_info->snore->snore_parameters, sizeof(snore_parameters_t)));
-		printf("snore: up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
+        ESP_ERROR_CHECK(nvs_set_u8(nvs_config_handler, "snore_en", 0));
+		printf("snore: enable = %d, up_hold_time_s = %d, threshold_5s = %d, threshold = %d, pwm = %d, tmr = %d\n",
+																									device_info->snore->enable,
 																									device_info->snore->snore_parameters.up_hold_time_s,
 																									device_info->snore->snore_parameters.threshold_5s,
 																									device_info->snore->snore_parameters.threshold,

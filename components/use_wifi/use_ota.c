@@ -35,6 +35,15 @@ extern char user_airbag_publish_topic[64];
 
 static bool s_mqtt_paused_for_ota = false;
 
+/* 业务任务已经删掉，不会自行恢复。留 1 秒让失败或成功的 MQTT 报文发出去。 */
+static void ota_reboot(const char *why) __attribute__((noreturn));
+static void ota_reboot(const char *why)
+{
+    ESP_LOGW(TAG, "业务任务已释放，%s，即将重启", why);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+}
+
 /* OTA HTTPS 下载前暂停 MQTT TLS，释放内部 RAM 给第二路 mbedTLS */
 static void ota_mqtt_pause_for_download(void)
 {
@@ -148,6 +157,8 @@ void advanced_ota_example_task(void *pvParameter)
         .cert_pem = (char *)ca_root_cert,
         .timeout_ms = CONFIG_EXAMPLE_OTA_RECV_TIMEOUT,
         .keep_alive_enable = true,
+        /* 大于镜像头 289，且不超过 1024，malloc 仍落在内部 RAM，避免写 Flash 时缓存关闭后访问 PSRAM */
+        .buffer_size = 1024,
     };
 
     esp_https_ota_config_t ota_config = {
@@ -159,9 +170,7 @@ void advanced_ota_example_task(void *pvParameter)
     {
         ESP_LOGE(TAG, "ESP HTTPS OTA Begin failed: %s", esp_err_to_name(err));
         set_ota_now_flag(0);
-        ota_mqtt_resume_after_download();
-        vTaskDelete(NULL);
-        return;
+        ota_reboot("HTTPS 开始失败");
     }
 
     esp_app_desc_t app_desc;
@@ -232,8 +241,7 @@ void advanced_ota_example_task(void *pvParameter)
                 ESP_LOGE(TAG, "Image validation failed, image is corrupted");
             }
             ESP_LOGE(TAG, "ESP_HTTPS_OTA upgrade failed 0x%x", ota_finish_err);
-            ota_mqtt_resume_after_download();
-            vTaskDelete(NULL);
+            ota_reboot("板端校验失败");
         }
     }
 ota_end:
@@ -241,9 +249,8 @@ ota_end:
     if (https_ota_handle != NULL) {
         esp_https_ota_abort(https_ota_handle);
     }
-    ota_mqtt_resume_after_download();
     ESP_LOGE(TAG, "ESP_HTTPS_OTA upgrade failed");
-    vTaskDelete(NULL);
+    ota_reboot("板端升级失败");
 }
 
 void ota_start(void)
@@ -253,10 +260,12 @@ void ota_start(void)
         return;
     }
     set_ota_now_flag(1);
+    ota_release_business_tasks();
     if (xTaskCreate(advanced_ota_example_task, "advanced_ota_example_task",
                     1024 * 8, NULL, 1, NULL) != pdPASS) {
         set_ota_now_flag(0);
         ESP_LOGE(TAG, "create board OTA task failed");
+        ota_reboot("创建板端 OTA 任务失败");
     }
 }
 
@@ -537,15 +546,13 @@ static void sensor_ota_download_task(void *pv)
         ESP_LOGE(TAG, "sensor OTA abort: sensor not ready");
         sensor_ota_report_fail("-1", "sensor not ready");
         set_ota_now_flag(0);
-        vTaskDelete(NULL);
-        return;
+        ota_reboot("传感器未就绪");
     }
     if (get_sleep_up_flag()) {
         ESP_LOGE(TAG, "sensor OTA abort: sleep report busy");
         sensor_ota_report_fail("-1", "sleep report busy");
         set_ota_now_flag(0);
-        vTaskDelete(NULL);
-        return;
+        ota_reboot("睡眠报告忙");
     }
 
     cur_ver = get_sensor_version();
@@ -561,8 +568,7 @@ static void sensor_ota_download_task(void *pv)
         ESP_LOGE(TAG, "sensor fw download failed");
         sensor_ota_report_fail("-2", "download failed");
         set_ota_now_flag(0);
-        vTaskDelete(NULL);
-        return;
+        ota_reboot("传感器固件下载失败");
     }
     printf("ota: sensor fw downloaded len=%u\n", (unsigned)len);
     for (wait_i = 0; wait_i < 20; wait_i++) {
@@ -584,8 +590,7 @@ static void sensor_ota_download_task(void *pv)
         free(buf);
         sensor_ota_report_fail("-1", "sleep report busy");
         set_ota_now_flag(0);
-        vTaskDelete(NULL);
-        return;
+        ota_reboot("睡眠报告忙");
     }
 
     ota_report_progress(OTA_MODULE_SENSOR, "60", "uart flashing");
@@ -596,13 +601,12 @@ static void sensor_ota_download_task(void *pv)
         set_sensor_version(device_info->ota.upgrade_version);
         vTaskDelay(pdMS_TO_TICKS(2000));
         sensor_ota_report_ok(device_info->ota.upgrade_version);
-    } else {
-        ESP_LOGE(TAG, "sensor uart flash failed");
-        sensor_ota_report_fail("-4", "uart flash failed");
+        ota_reboot("传感器升级成功");
     }
-
+    ESP_LOGE(TAG, "sensor uart flash failed");
+    sensor_ota_report_fail("-4", "uart flash failed");
     set_ota_now_flag(0);
-    vTaskDelete(NULL);
+    ota_reboot("传感器刷写失败");
 }
 
 void sensor_ota_start(void)
@@ -617,11 +621,13 @@ void sensor_ota_start(void)
         return;
     }
     set_ota_now_flag(1);
+    ota_release_business_tasks();
     if (xTaskCreate(sensor_ota_download_task, "sensor_ota_dl",
                     1024 * 10, NULL, 5, NULL) != pdPASS) {
         set_ota_now_flag(0);
         ESP_LOGE(TAG, "create sensor OTA task failed");
         sensor_ota_report_fail("-1", "create task failed");
+        ota_reboot("创建传感器 OTA 任务失败");
     }
 }
 

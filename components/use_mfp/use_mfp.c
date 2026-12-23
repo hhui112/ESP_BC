@@ -168,6 +168,12 @@ void prepare_mfp_SOFT_START(uint32_t keys,uint8_t pwm, uint8_t tmr,uint8_t repea
     uint8_t uartTxbuff[20];
     memset(uartTxbuff,0,sizeof(uartTxbuff));
     int i = 0;
+
+    printf("KEYS_TYPE_SOFT_START\n");
+    /* 目的：区分打鼾抬起和放平，并留下本次入队的速度、时间 */
+    printf("[MFP_TX] soft keys=0x%08lX pwm=%u tmr=%u\n",
+           (unsigned long)keys, (unsigned)pwm, (unsigned)tmr);
+
     uartTxbuff[i++] = 0x07;
     uartTxbuff[i++] = 0x01;
     uartTxbuff[i++] = (keys) & 0xFF;        

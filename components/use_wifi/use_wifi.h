@@ -22,4 +22,10 @@ void initialize_wifi(void);
  */
 void use_wifi_mqtt_init_and_start_after_time_sync(void);
 
+/**
+ * 配网拆 Wi-Fi 之前调用。直到下一次拿到 IP，这段里的 MQTT 断开不报 mqttFail，也不计入重连次数。
+ * 目的：开机自动连接还没完成时，配网拆线不应先被记成失败。
+ */
+void use_wifi_begin_prov_mqtt_silent(void);
+
 #endif 
