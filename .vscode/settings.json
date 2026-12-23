@@ -89,7 +89,7 @@
     "time.h": "c"
   },
   "idf.adapterTargetName": "esp32",
-  "idf.portWin": "COM16",
+  "idf.portWin": "COM11",
   "idf.espIdfPathWin": "D:/Espressif/frameworks/esp-idf-v4.4.8/",
   "idf.toolsPathWin": "D:\\Espressif",
   "idf.pythonInstallPath": "D:\\Espressif\\tools\\idf-python\\3.11.2\\python.exe",
