@@ -77,7 +77,6 @@ static uint32_t snore_blocked_until_s = 0;                //闹钟指令后 120s
 
 static QueueHandle_t uart2_queue;
 
-union SyncCommunicationData_t g_Sync_TX;
 union SyncCommunicationData_t g_Sync_RX;
 g_system_flag_t g_system_flag;
 
@@ -582,20 +581,33 @@ void snoring_detection_func(void)
 
 }
 
-// 系统控制任务（LED指示灯 + 打鼾检测）
+static void handle_snore_trigger(bool is_demo);
+
+// 系统控制任务（LED指示灯 + 打鼾检测 + 打鼾干预）
 // 这个任务独立于调试显示，量产时必须保留
 void system_control_task(void *pv)
 {
+    uint8_t cnt = 0;
+    snore_state_t *st = &device_info->snore->snore_state;
+
     while(1)
     {
         /* 低电平点亮。绿灯只表示 MQTT 已连上，红灯表示 MQTT 未连上（含 WiFi 已关联但 TCP 未通） */
         gpio_set_level(LED_RED, device_info->aliyun.flag ? 1 : 0);
         gpio_set_level(LED_GREEN, device_info->aliyun.flag ? 0 : 1);
 
-        // 打鼾检测逻辑
-        snoring_detection_func();
+        /* 目的：干预按秒计时。正式触发优先于演示。检测仍按 5 秒一次，避免同一包 5 秒数据被重复计入窗口。 */
+        if (st->triggered_flag) {
+            handle_snore_trigger(false);
+        } else if (st->triggered_flag_demo) {
+            handle_snore_trigger(true);
+        }
+        if (cnt == 0) {
+            snoring_detection_func();
+        }
+        cnt = (cnt + 1) % 5;
 
-        vTaskDelay(5000 / portTICK_PERIOD_MS);
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
     vTaskDelete(NULL);
 }
@@ -1349,8 +1361,8 @@ void utc_get_task(void *pv)
     printf("[UTC] SNTP 同步成功\n");
 
     while (1) {
-        time(&now);
-        localtime_r(&now, &ti);
+            time(&now);
+            localtime_r(&now, &ti);
         device_info->utc.time_stamp = (uint32_t)now;
         human_year = ti.tm_year + 1900;
         human_mon  = ti.tm_mon + 1;
@@ -1460,60 +1472,6 @@ static void realtime_up_task(void *pv)
 }
 
 /*
-// 函数：根据当前 g_Sync_TX.BcPlugInPacket 设置填充发送的数据包（如键值等）
-// 参数：type：数据包类型
-// 参数：keys：键值 pwm：缓启动速度 tmr：缓启动时间
-// 返回：无
-*/
-void prepare_mfp_command(uint8_t type, uint32_t keys, uint8_t pwm, uint8_t tmr)
-{
-    // 清零发送数据包缓存
-    memset(g_Sync_TX.rawData, 0, sizeof(g_Sync_TX.rawData));
-
-    switch(type) {
-        case KEYS_TYPE_NORMAL:
-            printf("KEYS_TYPE_NORMAL\n");
-            g_Sync_TX.PlugInPacket_Normal.length   = 0x05;  // 数据部分长度
-            g_Sync_TX.PlugInPacket_Normal.type     = 0x01;  // 固定类型
-            g_Sync_TX.PlugInPacket_Normal.keys     = keys;  // 设置不同的命令键值
-            g_Sync_TX.PlugInPacket_Normal.ctrlMode = 0x00;
-            g_Sync_TX.PlugInPacket_Normal.checksum = syncCalcCheckSum();
-            break;
-
-        case KEYS_TYPE_SOFT_START:
-            printf("KEYS_TYPE_SOFT_START\n");
-            g_Sync_TX.PlugInPacket_SlowStart.length   = 0x07;  // 数据部分长度
-            g_Sync_TX.PlugInPacket_SlowStart.type     = 0x01;  // 固定类型
-            g_Sync_TX.PlugInPacket_SlowStart.keys     = keys;  // 设置不同的命令键值
-            g_Sync_TX.PlugInPacket_SlowStart.cmd      = 0x00;
-            g_Sync_TX.PlugInPacket_SlowStart.pwm      = pwm;   // 设置传入的 pwm
-            if(keys == KEY_HEAD_LOWER){
-                g_Sync_TX.PlugInPacket_SlowStart.tmr = (tmr + 5 > 0xFF) ? 0xFF : (tmr + 5);  // 头部放下，时间增加5秒
-            }else{
-                g_Sync_TX.PlugInPacket_SlowStart.tmr  = tmr;  // 使用传入的 tmr
-            }
-            g_Sync_TX.PlugInPacket_SlowStart.checksum = syncCalcCheckSum();
-            break;
-
-        case KEYS_TYPE_MASSAGE:
-            printf("KEYS_TYPE_MASSAGE\n");
-            g_Sync_TX.PlugInPacket_MASSAGE.length   = 0x0a;     // 数据部分长度
-            g_Sync_TX.PlugInPacket_MASSAGE.type     = 0x01;     // 固定类型
-            g_Sync_TX.PlugInPacket_MASSAGE.keys     = keys;     // 设置不同的命令键值
-            g_Sync_TX.PlugInPacket_MASSAGE.reserve1 = 0x0000;
-            g_Sync_TX.PlugInPacket_MASSAGE.cmd      = 0x00;
-            g_Sync_TX.PlugInPacket_MASSAGE.ctrcmd   = 0x00;
-            g_Sync_TX.PlugInPacket_MASSAGE.reserve2 = 0x0000;
-            g_Sync_TX.PlugInPacket_MASSAGE.checksum = syncCalcCheckSum();
-            break;
-
-        default:
-            return;
-    }
-}
-
-
-/*
 * 打鼾干预/演示 MQTT上报
 */
 static void snore_report_publish(const snore_parameters_t *params, const char *tag)
@@ -1542,17 +1500,20 @@ static void snore_clear_trigger(bool is_demo)
     }
 }
 
-/* 未干预：发抬升命令（连发 3 次后进入干预）；干预中：保持时间到后发放平命令（连发 3 次后结束） */
+/* 未干预：抬起命令入队一次后进入保持；保持到期后放平命令入队一次并结束。
+ * 真正下发在状态帧校验通过后，由 mfp_queue_pop_send() 调用 uart_mfp_send()。
+ * repeat=2，与床控相同。 */
 static void handle_snore_trigger(bool is_demo)
 {
-    static uint8_t send_attempts = 0;
     snore_state_t *st = &device_info->snore->snore_state;
     const snore_parameters_t *params = is_demo ? &snore_parameters_demo : &device_info->snore->snore_parameters;
+    uint8_t flat_tmr;
 
     if (!is_demo && device_info->snore->enable == 0) {
         st->triggered_flag = false;
         return;
     }
+
     if (!st->is_intervening) {
         /* 闹钟指令后 120s 内不执行新打鼾干预 */
         if ((uint32_t)(xTaskGetTickCount() / pdMS_TO_TICKS(1000)) < snore_blocked_until_s) {
@@ -1560,29 +1521,25 @@ static void handle_snore_trigger(bool is_demo)
             return;
         }
         printf("触发打鼾干预%s\n", is_demo ? "(演示)" : "");
-        prepare_mfp_command(KEYS_TYPE_SOFT_START, KEY_MEMORY4, params->pwm, params->tmr);
-        mfp_dateSend();
-        if (++send_attempts >= 3) {
-            send_attempts = 0;
-            st->is_intervening = true;
-            st->last_triggered_time_s = device_info->utc.time_stamp;
-            snore_report_publish(params, "上报打鼾干预数据");
-        }
+        /* 目的：抬起只入队一次，保持时间从此时开始算。 */
+        prepare_mfp_SOFT_START(KEY_MEMORY4, params->pwm, params->tmr, 2);
+        st->is_intervening = true;
+        st->last_triggered_time_s = device_info->utc.time_stamp;
+        snore_report_publish(params, "上报打鼾干预数据");
         return;
     }
 
     if (device_info->utc.time_stamp - st->last_triggered_time_s < params->up_hold_time_s) {
         return;
     }
+
     printf("打鼾干预结束%s\n", is_demo ? "(演示)" : "");
-            prepare_mfp_command(KEYS_TYPE_SOFT_START, KEY_ALLFATE, params->pwm, params->tmr);
-            mfp_dateSend();
-    if (++send_attempts >= 3) {
-                send_attempts = 0;
-        st->is_intervening = false;
-        snore_clear_trigger(is_demo);
-        snore_report_publish(params, "上报打鼾干预数据(结束)");
-    }
+    /* 目的：只有打鼾放平把缓启动时间加 5 秒。 */
+    flat_tmr = (params->tmr + 5 > 0xFF) ? 0xFF : (uint8_t)(params->tmr + 5);
+    prepare_mfp_SOFT_START(KEY_ALLFATE, params->pwm, flat_tmr, 2);
+    st->is_intervening = false;
+    snore_clear_trigger(is_demo);
+    snore_report_publish(params, "上报打鼾干预数据(结束)");
 }
 
 /* 查询主控盒状态：最近一帧转十六进制（空格分隔），BLE + MQTT 回复 */
@@ -1777,27 +1734,6 @@ static void MFP_DataReceive_task(void *arg)
     }
 }
 
-static void handle_snore_trigger_task(void *arg)
-{
-    while (1) 
-    {       
- 
-        if (device_info->snore->snore_state.triggered_flag || device_info->snore->snore_state.triggered_flag_demo) // 处理打鼾干预（不重复发就不清 mfp_tx_ready） 
-        {
-            if (device_info->snore->snore_state.triggered_flag) {
-                handle_snore_trigger(false);
-            } else {
-                // printf("demo triggerd \r\n");
-                handle_snore_trigger(true);
-            }
-            g_system_flag.mfp_tx_ready = 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    vTaskDelete(NULL);
-}
-
-
 /* 打鼾参数帧：[5..8] 保持时间(大端) [9] 5s 阈值 [10] 2 分钟阈值 [11] pwm [12] tmr */
 static void snore_params_from_frame(snore_parameters_t *p, const uint8_t *data)
 {
@@ -1916,7 +1852,6 @@ void ota_release_business_tasks(void)
         "report_sync",
         "ble_task",
         "MFP_DataReceive",
-        "MFP_DataSend_ta",
         "mqtt_key_parser",
     };
     TaskHandle_t self = xTaskGetCurrentTaskHandle();
@@ -1976,12 +1911,10 @@ void app_control_server(void)
     //utc 获取
     xTaskCreatePinnedToCore(utc_get_task, "utc_get", 1024*6, NULL, 3, NULL, 1);      //缩减4096*2   ok
     
-    //系统控制任务（LED + 打鼾检测）- 量产必须保留
-    xTaskCreatePinnedToCore(system_control_task, "sys_ctrl", 1024*2, NULL, 2, NULL, 1);
+    /* 目的：干预上报里有 512 字节 JSON，原来 2KB 栈会溢出。按原先打鼾任务 4KB 再留余量。 */
+    xTaskCreatePinnedToCore(system_control_task, "sys_ctrl", 1024*6, NULL, 2, NULL, 1);
 
     xTaskCreate(MFP_DataReceive_task, "MFP_DataReceive_task", ECHO_TASK_STACK_SIZE, NULL, 10, NULL);     // mfp口的接收任务 1024*4
-
-    xTaskCreate(handle_snore_trigger_task, "MFP_DataSend_task ", ECHO_TASK_STACK_SIZE, NULL, 7, NULL); // 打鼾干预任务 1024*4
 
     xTaskCreatePinnedToCore(mqtt_key_parser_task, "mqtt_key_parser_task", 1024*4, NULL, 5, NULL, 1);
 
